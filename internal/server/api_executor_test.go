@@ -72,7 +72,7 @@ func TestExecutorAPI(t *testing.T) {
 		_, task := e.do("POST", "/executor/"+xid+"/tasks?wait=10s", xtok, map[string]any{"version": "test"})
 		got <- task
 	}()
-	time.Sleep(100 * time.Millisecond)
+	parked(t, e.srv, "grants")
 	code, doc = e.do("POST", "/request/"+id+"/vote", e.alice, map[string]any{"choice": "approve"})
 	require.Equal(t, http.StatusOK, code, "%v", doc)
 	var task map[string]any

@@ -48,3 +48,11 @@ func (h *hub) notify(keys ...string) {
 		}
 	}
 }
+
+// waiting counts the waiters on key (tests use it to know a long poll is
+// parked before acting).
+func (h *hub) waiting(key string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs[key])
+}

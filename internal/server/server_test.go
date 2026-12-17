@@ -204,6 +204,14 @@ func TestProblems(t *testing.T) {
 	assert.Equal(t, "client-not-accepted", doc["type"])
 }
 
+// parked waits until a long poll is waiting on key, so the test's action
+// really has to wake it (rather than racing ahead of it).
+func parked(t *testing.T, srv *Server, key string) {
+	t.Helper()
+	require.Eventually(t, func() bool { return srv.hub.waiting(key) > 0 }, 5*time.Second, 5*time.Millisecond,
+		"no long poll waiting on %s", key)
+}
+
 func TestLongPollWakesOnVote(t *testing.T) {
 	e := setup(t)
 	id := e.create()
@@ -212,7 +220,7 @@ func TestLongPollWakesOnVote(t *testing.T) {
 		_, doc := e.do("GET", "/request/"+id+"?wait=10s", e.client, nil)
 		done <- doc
 	}()
-	time.Sleep(100 * time.Millisecond)
+	parked(t, e.srv, "req:"+id)
 	select {
 	case <-done:
 		t.Fatal("returned before any result")
@@ -239,7 +247,7 @@ func TestLongPollWakesOnLapse(t *testing.T) {
 		_, doc := e.do("GET", "/request/"+id+"?wait=10s&after_revision=1", e.client, nil)
 		done <- doc
 	}()
-	time.Sleep(100 * time.Millisecond)
+	parked(t, e.srv, "req:"+id)
 	e.clk.Add(time.Hour)
 	e.srv.Tick(context.Background())
 	select {
@@ -268,7 +276,7 @@ func TestInboxLongPollWakesOnCreate(t *testing.T) {
 		_, doc := e.do("GET", "/me/inbox?wait=10s", e.alice, nil)
 		done <- doc
 	}()
-	time.Sleep(100 * time.Millisecond)
+	parked(t, e.srv, "actor:"+e.aliceID)
 	e.create()
 	select {
 	case doc := <-done:
