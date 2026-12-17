@@ -296,3 +296,17 @@ func TestAgentRegistration(t *testing.T) {
 	assert.False(t, f.s.HasRole(ctx, f.alice.ID, RoleActorAdmin))
 	assert.Error(t, f.s.GrantRole(ctx, AdminCLI, a.ID, RoleAdmin), "agents hold no roles")
 }
+
+func TestFreshAuthNeverRoutesToAgents(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	fa := scope.Duration(10 * time.Minute)
+	standingFixture(t, f, func(in *StandingInput) { in.FreshAuth = &fa })
+	_, err := f.s.CreateAgent(ctx, AdminCLI, "db-bot", "bob")
+	require.NoError(t, err)
+	_, err = f.s.DelegateStanding(ctx, human(f.bob), "prod-sudo", "db-bot", "")
+	require.NoError(t, err)
+	r, _, err := f.s.CreateRequest(ctx, f.client.ID, NewRequest{Standing: "prod-sudo"}, "")
+	require.NoError(t, err)
+	assert.Equal(t, "bob", r.Seats[1].Assignee.Name, "the seat stays with the human")
+}

@@ -40,6 +40,9 @@ type Event struct {
 	Revision   int
 	Note       string
 	Standing   string
+	// Labels and Value carry metric details (spec §12): never content.
+	Labels map[string]string
+	Value  float64
 }
 
 // TxHook runs in the transaction of every event; an error aborts the change.

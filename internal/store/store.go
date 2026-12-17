@@ -69,6 +69,8 @@ type Store struct {
 	hooks         []TxHook
 	listeners     []func([]Event)
 
+	statsProviders []StatsProvider
+
 	evMu   sync.Mutex
 	events map[*sql.Tx][]Event
 }
@@ -264,6 +266,7 @@ func (s *Store) audit(ctx context.Context, tx *sql.Tx, by By, action, targetKind
 
 // AuditEntry is one audit row.
 type AuditEntry struct {
+	ID         int64          `json:"id"`
 	At         time.Time      `json:"at"`
 	ActorKind  string         `json:"actor_kind"`
 	ActorID    string         `json:"actor_id"`
@@ -297,4 +300,59 @@ func (s *Store) Audit(ctx context.Context, prefix string) ([]AuditEntry, error) 
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// AuditPage returns up to limit audit entries with id below before (0 =
+// newest), newest first, optionally filtered by action prefix and target.
+// The returned cursor is the last entry's id (0 when there are no more).
+func (s *Store) AuditPage(ctx context.Context, prefix, targetID string, before int64, limit int) ([]AuditEntry, int64, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT id, at, actor_kind, actor_id, action, target_kind, target_id, detail FROM audit
+		WHERE action LIKE ? ESCAPE '\'`
+	args := []any{strings.ReplaceAll(prefix, "%", `\%`) + "%"}
+	if targetID != "" {
+		q += ` AND target_id = ?`
+		args = append(args, targetID)
+	}
+	if before > 0 {
+		q += ` AND id < ?`
+		args = append(args, before)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.r.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []AuditEntry
+	var last int64
+	for rows.Next() {
+		var e AuditEntry
+		var at int64
+		var detail string
+		if err := rows.Scan(&e.ID, &at, &e.ActorKind, &e.ActorID, &e.Action, &e.TargetKind, &e.TargetID, &detail); err != nil {
+			return nil, 0, err
+		}
+		e.At = fromMS(at)
+		if err := json.Unmarshal([]byte(detail), &e.Detail); err != nil {
+			return nil, 0, err
+		}
+		last = e.ID
+		out = append(out, e)
+	}
+	if len(out) < limit {
+		last = 0
+	}
+	return out, last, rows.Err()
+}
+
+// Ping checks the database is writable.
+func (s *Store) Ping(ctx context.Context) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `PRAGMA user_version`)
+		return err
+	})
 }

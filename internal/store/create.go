@@ -420,7 +420,11 @@ func (s *Store) create(ctx context.Context, a asker, nr NewRequest, idemKey stri
 		if err := s.audit(ctx, tx, a.by, "request.create", "request", id, detail); err != nil {
 			return err
 		}
-		return s.emit(ctx, tx, Event{Kind: EvCreated, RequestID: id})
+		kind := "oneoff"
+		if p.standingID != "" {
+			kind = "case"
+		}
+		return s.emit(ctx, tx, Event{Kind: EvCreated, RequestID: id, Labels: map[string]string{"kind": kind}})
 	})
 	if err != nil {
 		return Request{}, false, err

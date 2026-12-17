@@ -88,6 +88,9 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		if cur != nil && actor == "agent" && cur.By.ID != in.ActorID {
 			return fmt.Errorf("%w: an agent may change only its own vote", ErrForbidden)
 		}
+		if actor == "agent" && req.FreshAuth != nil {
+			return fmt.Errorf("%w: this request needs a recently signed-in human", ErrForbidden)
+		}
 		if actor == "human" {
 			if age := StepUpAge(&req, in.MaxAuthAge); age > 0 && (in.AuthTime == nil || now.Sub(*in.AuthTime) > age) {
 				return fmt.Errorf("%w: sign in again (within %s) to vote on this request", ErrStepUp, age)
@@ -155,7 +158,11 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		if err := s.audit(ctx, tx, By{Kind: actor, ID: in.ActorID}, "request.vote", "request", req.ID, detail); err != nil {
 			return err
 		}
-		ev := Event{Kind: EvVote, RequestID: req.ID, Seat: seat.Seat, Actor: in.ActorID, Status: choice}
+		ev := Event{Kind: EvVote, RequestID: req.ID, Seat: seat.Seat, Actor: in.ActorID, Status: choice,
+			Labels: map[string]string{"voter_kind": actor, "narrowed": narrowedLabel(&req, in, granted, until, now)}}
+		if until != nil {
+			ev.Value = until.Sub(now).Seconds()
+		}
 		if cur != nil {
 			ev.PrevActor, ev.PrevStatus = cur.By.ID, cur.Choice
 		}
@@ -272,8 +279,15 @@ func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.T
 	if req.Result != nil {
 		prev = req.Result.Status
 	}
-	if err := s.emit(ctx, tx, Event{Kind: EvResult, RequestID: id, Status: string(out.Status), PrevStatus: prev,
-		Revision: rev}); err != nil {
+	ev := Event{Kind: EvResult, RequestID: id, Status: string(out.Status), PrevStatus: prev, Revision: rev,
+		Labels: map[string]string{"reason": out.Reason}}
+	switch {
+	case prev == "":
+		ev.Value = now.Sub(req.CreatedAt).Seconds() // time to result
+	case out.Status == result.Lapsed && req.Result.ValidUntil != nil:
+		ev.Value = now.Sub(*req.Result.ValidUntil).Seconds() // lapse lag
+	}
+	if err := s.emit(ctx, tx, ev); err != nil {
 		return err
 	}
 	// revisable: false closes the request together with its first result.
@@ -366,3 +380,28 @@ func scanIDs(rows *sql.Rows) ([]string, error) {
 
 // IsWidened reports whether err is a scope or duration narrowing failure.
 func IsWidened(err error) bool { return errors.Is(err, scope.ErrWidened) }
+
+// narrowedLabel classifies an approval for metrics: scope, duration, both
+// or none narrowed relative to the request.
+func narrowedLabel(req *Request, in VoteInput, granted scope.Values, until *time.Time, now time.Time) string {
+	if !in.Approve || in.EndNow {
+		return "none"
+	}
+	sc := false
+	reqd := req.Scope.Requested()
+	for k, v := range granted {
+		if !bytes.Equal(v, reqd[k]) {
+			sc = true
+		}
+	}
+	du := req.Duration != nil && until != nil && until.Sub(now) < time.Duration(req.Duration.Requested)
+	switch {
+	case sc && du:
+		return "both"
+	case sc:
+		return "scope"
+	case du:
+		return "duration"
+	}
+	return "none"
+}

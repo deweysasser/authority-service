@@ -539,3 +539,67 @@ func clientRequestState(ctx context.Context, tx *sql.Tx, clientID, id string) (s
 	}
 	return state, err
 }
+
+// VoteHistory lists requests the actor voted on, newest vote first. before
+// is a request-id cursor from the previous page.
+func (s *Store) VoteHistory(ctx context.Context, actorID, before string, limit int) ([]Request, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	q := `SELECT request_id FROM votes WHERE actor_id = ?`
+	args := []any{actorID}
+	if before != "" {
+		q += ` AND request_id < ?`
+		args = append(args, before)
+	}
+	q += ` GROUP BY request_id ORDER BY request_id DESC LIMIT ?`
+	args = append(args, limit)
+	return s.requestsByQuery(ctx, q, args...)
+}
+
+// Visible lists requests the actor can see that are not closed out, for
+// the inbox's Open tab: resolved but revisable, where it holds a seat.
+func (s *Store) OpenForActor(ctx context.Context, actorID string) ([]Request, error) {
+	return s.requestsByQuery(ctx, `
+		SELECT DISTINCT r.id FROM requests r JOIN seats st ON st.request_id = r.id
+		WHERE r.state IN ('approved', 'rejected', 'closed') AND (r.state != 'closed' OR r.result_valid_until IS NOT NULL)
+		  AND (st.assignee_id = ?1 OR EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1))
+		ORDER BY r.id DESC LIMIT 200`, actorID)
+}
+
+// DelegatedOut lists pending requests where the actor is in a seat's chain
+// but not its assignee.
+func (s *Store) DelegatedOut(ctx context.Context, actorID string) ([]Request, error) {
+	return s.requestsByQuery(ctx, `
+		SELECT DISTINCT r.id FROM requests r JOIN seats st ON st.request_id = r.id
+		WHERE r.state = 'pending' AND st.assignee_id != ?1
+		  AND EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1)
+		ORDER BY r.id DESC LIMIT 200`, actorID)
+}
+
+// AutoClose closes resolved requests whose last revision is older than
+// after (spec §4.4 --auto-close-after).
+func (s *Store) AutoClose(ctx context.Context, after time.Duration) (int, error) {
+	n := 0
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		cutoff := toMS(s.now().Add(-after))
+		rows, err := tx.QueryContext(ctx, `
+			SELECT r.id FROM requests r WHERE r.state IN ('approved', 'rejected')
+			  AND (SELECT max(at) FROM result_revisions rr WHERE rr.request_id = r.id) < ?`, cutoff)
+		if err != nil {
+			return err
+		}
+		ids, err := scanIDs(rows)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			if err := s.closeTx(ctx, tx, System, id, nil, "auto-closed"); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	return n, err
+}

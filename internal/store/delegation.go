@@ -114,8 +114,9 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 	first := len(initial) > 0 && initial[0]
 	var state string
 	var standingID, requester sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT state, standing_id, requested_by FROM requests WHERE id = ?`, reqID).
-		Scan(&state, &standingID, &requester); err != nil {
+	var freshAuth sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT state, standing_id, requested_by, fresh_auth_ms FROM requests WHERE id = ?`, reqID).
+		Scan(&state, &standingID, &requester, &freshAuth); err != nil {
 		return 0, err
 	}
 	if state != ReqPending {
@@ -165,7 +166,13 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 	_ = rows.Close()
 
 	ai := newActorInfo(ctx, tx)
-	chains := route.Route(g, in, route.Options{IsHuman: ai.isHuman, Active: ai.active,
+	routable := ai.active
+	if freshAuth.Valid {
+		// fresh_auth asks for a human who signed in recently; agents can't
+		// step up, so such requests never route to them.
+		routable = func(a string) bool { return ai.active(a) && ai.isHuman(a) }
+	}
+	chains := route.Route(g, in, route.Options{IsHuman: ai.isHuman, Active: routable,
 		Requester: requester.String, Voted: voted})
 
 	var changed []int
