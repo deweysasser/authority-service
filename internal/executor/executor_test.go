@@ -5,6 +5,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -297,4 +298,37 @@ func TestFailedUpdateKeepsInstalled(t *testing.T) {
 	after, ok := e.ex.State().Get(g.ID)
 	require.True(t, ok)
 	assert.JSONEq(t, string(before.Installed), string(after.Installed), "the earlier install stays on record")
+}
+
+// TestReconcileKeepsGrantInstalledDuringList: a grant this executor installs
+// while reconcile is fetching the server's list (and so isn't on it) is not
+// taken for an orphan; a recorded grant the server no longer lists is.
+func TestReconcileKeepsGrantInstalledDuringList(t *testing.T) {
+	e := newEnv(t, 8*time.Hour)
+	ctx := context.Background()
+	id := e.request(t, time.Hour)
+	e.step(t)
+	g, err := e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+
+	// "gone-1" was recorded earlier and the server dropped it; "fresh-1" is
+	// installed (key line and local record) while the list is in flight.
+	require.NoError(t, e.ex.State().Put("gone-1", LocalGrant{Instance: "prod-ssh", ValidUntil: e.clk.Now().Add(time.Hour)}))
+	require.NoError(t, os.WriteFile(e.keys, []byte(e.lines(t)+"restrict "+pubKey+" approval:gone-1\n"), 0o600))
+	inner := e.ts.Config.Handler
+	var once sync.Once
+	e.ts.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/grants") {
+			once.Do(func() {
+				require.NoError(t, e.ex.State().Put("fresh-1", LocalGrant{Instance: "prod-ssh", ValidUntil: e.clk.Now().Add(time.Hour)}))
+				require.NoError(t, os.WriteFile(e.keys, []byte(e.lines(t)+"restrict "+pubKey+" approval:fresh-1\n"), 0o600))
+			})
+		}
+		inner.ServeHTTP(w, r)
+	})
+	require.NoError(t, e.ex.Reconcile(ctx))
+	got := e.lines(t)
+	assert.Contains(t, got, "approval:"+g.ID, "listed: kept")
+	assert.Contains(t, got, "approval:fresh-1", "installed during the list: kept")
+	assert.NotContains(t, got, "approval:gone-1", "recorded before, not listed: removed")
 }
