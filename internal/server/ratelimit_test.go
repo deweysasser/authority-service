@@ -20,7 +20,11 @@ func TestLimiter(t *testing.T) {
 	for i := range maxBuckets + 10 {
 		l.allow(fmt.Sprint(i))
 	}
-	assert.LessOrEqual(t, len(l.buckets), maxBuckets+1, "memory bounded")
+	assert.LessOrEqual(t, len(l.buckets), maxBuckets, "memory bounded")
+	assert.False(t, l.allow("new"), "fails closed while every bucket is drained")
+	assert.False(t, l.allow("a"), "existing drained buckets are not forgotten")
+	now = now.Add(time.Minute)
+	assert.True(t, l.allow("new"), "refilled buckets make room")
 }
 
 func TestClientIPUsesProxyAppendedEntry(t *testing.T) {

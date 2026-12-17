@@ -36,24 +36,24 @@ func (l *limiter) allow(key string) bool {
 	now := l.now()
 	b, ok := l.buckets[key]
 	if !ok {
+		if len(l.buckets) >= maxBuckets {
+			// Bound memory: drop buckets that have refilled (they would
+			// start full anyway). If none can go, fail closed for new keys
+			// rather than forget drained ones.
+			for k, v := range l.buckets {
+				if l.refilled(v, now) >= l.burst {
+					delete(l.buckets, k)
+				}
+			}
+			if len(l.buckets) >= maxBuckets {
+				return false
+			}
+		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[key] = b
 	}
 	b.tokens = l.refilled(b, now)
 	b.last = now
-	if len(l.buckets) > maxBuckets {
-		// Bound memory: drop buckets that have refilled (they'd start full
-		// anyway); if that isn't enough, start over. Forgetting buckets only
-		// ever grants extra tokens, never fewer.
-		for k, v := range l.buckets {
-			if k != key && l.refilled(v, now) >= l.burst {
-				delete(l.buckets, k)
-			}
-		}
-		if len(l.buckets) > maxBuckets {
-			l.buckets = map[string]*bucket{key: b}
-		}
-	}
 	if b.tokens < 1 {
 		return false
 	}
