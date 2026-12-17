@@ -55,7 +55,7 @@ type Config struct {
 	// revision (default 30 days).
 	AutoCloseAfter time.Duration
 	// TrustProxy uses X-Forwarded-For for rate-limit keys.
-	TrustProxy bool
+	TrustProxy bool // exactly one reverse proxy appends X-Forwarded-For
 	Version    string
 	// Ready reports extra readiness problems (OIDC discovery, outbox).
 	Ready func(ctx context.Context) error
@@ -292,12 +292,19 @@ func (s *Server) authed(h http.HandlerFunc, allowPending bool, kinds ...auth.Kin
 	})
 }
 
-// ClientIP returns the rate-limit key for r.
+// ClientIP returns the rate-limit key for r. With TrustProxy (exactly one
+// reverse proxy in front), it is the rightmost X-Forwarded-For entry: the
+// one the proxy appended. Entries to its left are client-supplied.
 func (s *Server) ClientIP(r *http.Request) string {
 	if s.cfg.TrustProxy {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			return strings.TrimSpace(first)
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			last := xff[len(xff)-1]
+			if i := strings.LastIndexByte(last, ','); i >= 0 {
+				last = last[i+1:]
+			}
+			if ip := strings.TrimSpace(last); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

@@ -76,7 +76,17 @@ func (s *Server) adminActorVerb(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, store.ErrNotFound)
 		return
 	}
-	a, err := s.st.SetActorState(r.Context(), principal(r).By(), r.PathValue("id"), verb)
+	p, target := principal(r), r.PathValue("id")
+	if target == p.ID {
+		writeProblem(w, http.StatusForbidden, "forbidden", "you cannot change your own state")
+		return
+	}
+	// Only an admin may act on an admin.
+	if s.st.HasRole(r.Context(), target, store.RoleAdmin) && !s.st.HasRole(r.Context(), p.ID, store.RoleAdmin) {
+		writeProblem(w, http.StatusForbidden, "forbidden", "only an admin may change an admin's state")
+		return
+	}
+	a, err := s.st.SetActorState(r.Context(), p.By(), target, verb)
 	if err != nil {
 		writeErr(w, r, err)
 		return
