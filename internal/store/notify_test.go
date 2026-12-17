@@ -294,13 +294,44 @@ func TestUnreadableSecretFailsOnlyItsRow(t *testing.T) {
 
 	items, err := f.s.ClaimOutbox(ctx, 10)
 	require.NoError(t, err, "one bad secret doesn't fail the batch")
-	require.NotEmpty(t, items)
-	for _, it := range items {
-		require.NotNil(t, it.Channel)
-		assert.NotEqual(t, ChanWebhook, it.Channel.Kind)
+	require.Len(t, items, 1, "the signal row still goes")
+	require.NotNil(t, items[0].Channel)
+	assert.Equal(t, ChanSignal, items[0].Channel.Kind)
+	f.clk.Add(time.Hour)
+	again, err := f.s.ClaimOutbox(ctx, 10)
+	require.NoError(t, err)
+	for _, it := range again {
+		assert.NotEqual(t, ChanWebhook, it.Channel.Kind, "the failed row isn't claimed again")
 	}
 	var failed int
 	require.NoError(t, f.s.r.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE failed_at IS NOT NULL
 		AND last_error = 'channel secret unreadable'`).Scan(&failed))
 	assert.Equal(t, 1, failed)
+}
+
+// TestOutboxOverdue: overdue counts from when a row became due, so a row
+// waiting out its backoff isn't stuck.
+func TestOutboxOverdue(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	_, _, err := f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234567"})
+	require.NoError(t, err)
+	f.clk.Add(10 * time.Minute)
+	st, err := f.s.OutboxStats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, st.Pending)
+	assert.Equal(t, 10*time.Minute, st.Overdue)
+
+	items, err := f.s.ClaimOutbox(ctx, 10)
+	require.NoError(t, err)
+	require.Len(t, items, 1)
+	require.NoError(t, f.s.RetryOutbox(ctx, items[0].ID, "signal down", f.clk.Now().Add(time.Hour)))
+	f.clk.Add(30 * time.Minute)
+	st, err = f.s.OutboxStats(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, st.Overdue, "in backoff, an hour old, not overdue")
+	f.clk.Add(45 * time.Minute)
+	st, err = f.s.OutboxStats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 15*time.Minute, st.Overdue, "due 15 minutes ago")
 }

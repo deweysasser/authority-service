@@ -128,6 +128,15 @@ func TestPurgeResolved(t *testing.T) {
 	require.NoError(t, err)
 	open, _, err := f.s.CreateRequest(ctx, f.client.ID, accessRequest("alice"), "")
 	require.NoError(t, err)
+	// Resolved but still open to revision: kept however old.
+	approved, _, err := f.s.CreateRequest(ctx, f.client.ID, accessRequest("alice"), "")
+	require.NoError(t, err)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: approved.ID, ActorID: f.alice.ID, Approve: true, Note: "KEEP-ME"})
+	require.NoError(t, err)
+	rejected, _, err := f.s.CreateRequest(ctx, f.client.ID, accessRequest("alice"), "")
+	require.NoError(t, err)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: rejected.ID, ActorID: f.alice.ID})
+	require.NoError(t, err)
 
 	n, err := f.s.PurgeResolved(ctx, 24*time.Hour)
 	require.NoError(t, err)
@@ -147,4 +156,12 @@ func TestPurgeResolved(t *testing.T) {
 	r, err = f.s.Request(ctx, open.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "OPS-4411", r.Justification, "open requests keep theirs")
+	for _, id := range []string{approved.ID, rejected.ID} {
+		r, err = f.s.Request(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "OPS-4411", r.Justification, "%s requests keep theirs", r.State)
+	}
+	n, err = f.s.PurgeResolved(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, n, "nothing left to purge")
 }

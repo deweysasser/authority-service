@@ -626,23 +626,47 @@ func (s *Store) AutoClose(ctx context.Context, after time.Duration) (int, error)
 // context, vote notes and evidence tokens. Results, scope, votes and audit
 // stay. It returns how many requests it purged.
 func (s *Store) PurgeResolved(ctx context.Context, retention time.Duration) (int, error) {
-	var n int
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		cut := toMS(s.now().Add(-retention))
-		const done = `state NOT IN ('pending', 'approved', 'rejected')
-			AND COALESCE(closed_at, resolved_at, created_at) < ?`
-		if _, err := tx.ExecContext(ctx, `UPDATE votes SET note = '', evidence = NULL
-			WHERE (note != '' OR evidence IS NOT NULL) AND request_id IN (SELECT id FROM requests WHERE `+done+`)`, cut); err != nil {
-			return err
-		}
-		res, err := tx.ExecContext(ctx, `UPDATE requests SET justification = '', question = '', context = NULL
-			WHERE (justification != '' OR question != '' OR context IS NOT NULL) AND `+done, cut)
+	// Finished, past retention, and nothing still resting on it: no grant
+	// that isn't revoked (an update or retry would need the votes'
+	// evidence) and no result still in force. Batches keep each write
+	// transaction short.
+	const batch = 500
+	total := 0
+	for {
+		var ids []string
+		err := s.write(ctx, func(tx *sql.Tx) error {
+			now := s.now()
+			rows, err := tx.QueryContext(ctx, `SELECT r.id FROM requests r
+				WHERE r.state NOT IN ('pending', 'approved', 'rejected')
+				  AND COALESCE(r.closed_at, r.resolved_at, r.created_at) < ?
+				  AND (r.result_valid_until IS NULL OR r.result_valid_until <= ?)
+				  AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.request_id = r.id AND g.state != 'revoked')
+				  AND (r.justification != '' OR r.question != '' OR r.context IS NOT NULL
+				    OR EXISTS (SELECT 1 FROM votes v WHERE v.request_id = r.id AND (v.note != '' OR v.evidence IS NOT NULL)))
+				LIMIT ?`, toMS(now.Add(-retention)), toMS(now), batch)
+			if err != nil {
+				return err
+			}
+			if ids, err = scanIDs(rows); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if _, err := tx.ExecContext(ctx, `UPDATE votes SET note = '', evidence = NULL WHERE request_id = ?`, id); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE requests SET justification = '', question = '', context = NULL WHERE id = ?`,
+					id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			return total, err
 		}
-		c, _ := res.RowsAffected()
-		n = int(c)
-		return nil
-	})
-	return n, err
+		total += len(ids)
+		if len(ids) < batch {
+			return total, nil
+		}
+	}
 }

@@ -628,3 +628,38 @@ func TestFailedGrantThenRejectedIsRevoked(t *testing.T) {
 		assert.Equal(t, "half done", g.LastError)
 	})
 }
+
+// TestPurgeSparesLiveGrants: a closed request whose grant is still live
+// (or whose result is still in force) keeps its votes' evidence and its
+// body, however old; once revoked and expired, it is purged.
+func TestPurgeSparesLiveGrants(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{}`)}))
+	_, err := f.s.CloseRequest(ctx, f.client.ID, r.ID, nil, "")
+	if err != nil {
+		// Requests filed as cases close through their owner; force it.
+		_, err = f.s.w.ExecContext(ctx, `UPDATE requests SET state = 'closed', closed_at = ? WHERE id = ?`, toMS(f.clk.Now()), r.ID)
+	}
+	require.NoError(t, err)
+	f.clk.Add(30 * time.Minute)
+	n, err := f.s.PurgeResolved(ctx, time.Minute)
+	require.NoError(t, err)
+	assert.Zero(t, n, "the grant is active and the result in force")
+
+	f.clk.Add(2 * time.Hour) // result lapsed, but the grant isn't revoked yet
+	_, err = f.s.w.ExecContext(ctx, `UPDATE requests SET result_valid_until = ? WHERE id = ?`, toMS(f.clk.Now().Add(-time.Minute)), r.ID)
+	require.NoError(t, err)
+	n, err = f.s.PurgeResolved(ctx, time.Minute)
+	require.NoError(t, err)
+	assert.Zero(t, n, "the grant is still not revoked")
+
+	_, err = f.s.w.ExecContext(ctx, `UPDATE grants SET state = 'revoked' WHERE request_id = ?`, r.ID)
+	require.NoError(t, err)
+	n, err = f.s.PurgeResolved(ctx, time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+}
