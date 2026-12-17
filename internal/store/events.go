@@ -56,15 +56,40 @@ func (s *Store) AddHook(h TxHook) { s.hooks = append(s.hooks, h) }
 // AddListener registers a post-commit listener. Call before serving.
 func (s *Store) AddListener(l func([]Event)) { s.listeners = append(s.listeners, l) }
 
-// emit records ev in tx: hooks run now, listeners after commit.
+// emit records ev in tx: hooks run now, listeners after commit. An event
+// emitted by a hook (a close following a result, say) is queued and
+// handled after the current event's hooks have all run, so every hook
+// sees an event before the changes its follow-ups make, and listeners get
+// events in cause-then-effect order.
 func (s *Store) emit(ctx context.Context, tx *sql.Tx, ev Event) error {
-	for _, h := range s.hooks {
-		if err := h(ctx, tx, ev); err != nil {
-			return err
-		}
-	}
 	s.evMu.Lock()
-	s.events[tx] = append(s.events[tx], ev)
+	if q, busy := s.pending[tx]; busy {
+		s.pending[tx] = append(q, ev)
+		s.evMu.Unlock()
+		return nil
+	}
+	s.pending[tx] = nil // busy
 	s.evMu.Unlock()
+	defer func() {
+		s.evMu.Lock()
+		delete(s.pending, tx)
+		s.evMu.Unlock()
+	}()
+	for queue := []Event{ev}; len(queue) > 0; {
+		e := queue[0]
+		queue = queue[1:]
+		s.evMu.Lock()
+		s.events[tx] = append(s.events[tx], e)
+		s.evMu.Unlock()
+		for _, h := range s.hooks {
+			if err := h(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		s.evMu.Lock()
+		queue = append(queue, s.pending[tx]...)
+		s.pending[tx] = nil
+		s.evMu.Unlock()
+	}
 	return nil
 }

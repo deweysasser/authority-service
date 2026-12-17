@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -662,4 +663,27 @@ func TestPurgeSparesLiveGrants(t *testing.T) {
 	n, err = f.s.PurgeResolved(ctx, time.Minute)
 	require.NoError(t, err)
 	assert.Equal(t, 1, n)
+}
+
+// TestNestedEventsInCauseOrder: a rejection that closes the request through
+// its grant reaches listeners as result, then closed (and the grant's
+// change), not the other way round.
+func TestNestedEventsInCauseOrder(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	var got []EventKind
+	f.s.AddListener(func(evs []Event) {
+		for _, e := range evs {
+			got = append(got, e.Kind)
+		}
+	})
+	r := f.file(t)
+	f.approve(t, r.ID)
+	got = nil
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: false, ExpectedRev: 1})
+	require.NoError(t, err)
+	ri, ci := slices.Index(got, EvResult), slices.Index(got, EvClosed)
+	require.GreaterOrEqual(t, ri, 0, "%v", got)
+	require.GreaterOrEqual(t, ci, 0, "%v", got)
+	assert.Less(t, ri, ci, "result before close: %v", got)
 }

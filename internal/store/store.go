@@ -75,6 +75,8 @@ type Store struct {
 
 	evMu   sync.Mutex
 	events map[*sql.Tx][]Event
+	// pending holds events emitted by hooks while a tx's emit is running.
+	pending map[*sql.Tx][]Event
 }
 
 const dbFileMode = 0o600
@@ -103,7 +105,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	w.SetMaxOpenConns(1)
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
-	s := &Store{w: w, now: cfg.Now, events: map[*sql.Tx][]Event{}}
+	s := &Store{w: w, now: cfg.Now, events: map[*sql.Tx][]Event{}, pending: map[*sql.Tx][]Event{}}
 	s.hooks = append(s.hooks, s.planGrants, s.planNotifications)
 	s.statsProviders = append(s.statsProviders, s.grantGauges)
 	if err := s.migrate(ctx); err != nil {
