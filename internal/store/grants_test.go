@@ -564,3 +564,67 @@ func TestCleanupRevokeRunsBeforeRetry(t *testing.T) {
 		"its lease survived the stuck sweep")
 	assert.Equal(t, workflow.StateActive, f.grant(t, r.ID).State)
 }
+
+// TestFailedGrantThenRejectedIsRevoked: a failed grant whose result is then
+// rejected ends revoked and the request closes, whether nothing was ever
+// attempted or its cleanup went through revoke_failed first.
+func TestFailedGrantThenRejectedIsRevoked(t *testing.T) {
+	reject := func(t *testing.T, f *wfFixture, id string) {
+		_, err := f.s.Vote(context.Background(), VoteInput{RequestID: id, ActorID: f.alice.ID, Approve: false, ExpectedRev: 1})
+		require.NoError(t, err)
+	}
+	t.Run("never attempted", func(t *testing.T) {
+		f := workflowFixture(t)
+		ctx := context.Background()
+		r := f.file(t)
+		f.approve(t, r.ID)
+		f.clk.Add(DefaultGrantRetryLimit + time.Minute)
+		require.NoError(t, f.s.RunGrantTimers(ctx))
+		require.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State)
+		reject(t, f, r.ID)
+		g := f.grant(t, r.ID)
+		assert.Equal(t, workflow.StateRevoked, g.State)
+		assert.Contains(t, g.LastError, "retry limit", "the failure stays on record")
+		req, err := f.s.Request(ctx, r.ID)
+		require.NoError(t, err)
+		assert.Equal(t, ReqClosed, req.State)
+	})
+	t.Run("cleanup alarmed, then done", func(t *testing.T) {
+		f := workflowFixture(t)
+		ctx := context.Background()
+		r := f.file(t)
+		f.approve(t, r.ID)
+		task := f.claim(t)
+		require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "half done"}))
+		require.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State)
+
+		// The cleanup revoke hangs past the alert window: revoke_failed.
+		f.clk.Add(DefaultRevokeAlertAfter + time.Minute)
+		require.NoError(t, f.s.RunGrantTimers(ctx))
+		require.Equal(t, workflow.StateRevokeFailed, f.grant(t, r.ID).State, "a stuck cleanup alarms")
+
+		reject(t, f, r.ID)
+		cleanup := f.claim(t)
+		require.NotNil(t, cleanup)
+		require.Equal(t, workflow.KindRevoke, cleanup.Kind)
+		require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, cleanup.LeaseID, workflow.Outcome{}))
+		assert.Equal(t, workflow.StateRevoked, f.grant(t, r.ID).State, "rejected: revoked, not failed")
+	})
+	t.Run("cleanup alarmed, still approved: back to failed", func(t *testing.T) {
+		f := workflowFixture(t)
+		ctx := context.Background()
+		r := f.file(t)
+		f.approve(t, r.ID)
+		task := f.claim(t)
+		require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "half done"}))
+		f.clk.Add(DefaultRevokeAlertAfter + time.Minute)
+		require.NoError(t, f.s.RunGrantTimers(ctx))
+		require.Equal(t, workflow.StateRevokeFailed, f.grant(t, r.ID).State)
+		cleanup := f.claim(t)
+		require.NotNil(t, cleanup)
+		require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, cleanup.LeaseID, workflow.Outcome{}))
+		g := f.grant(t, r.ID)
+		assert.Equal(t, workflow.StateFailed, g.State, "Retry is offered again")
+		assert.Equal(t, "half done", g.LastError)
+	})
+}

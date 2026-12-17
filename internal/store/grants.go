@@ -223,9 +223,33 @@ func (s *Store) startRevoke(ctx context.Context, tx *sql.Tx, gid, requestID, sta
 }
 
 func (s *Store) finishRevoke(ctx context.Context, tx *sql.Tx, gid, requestID, prev string) error {
-	// The cleanup after a failed grant or update (its last grant/update
-	// task failed): nothing stays installed and the grant stays failed, so
-	// Retry is still offered.
+	// Nothing is installed now. What comes next depends on the result as
+	// it stands, not on how the grant got here.
+	var rst string
+	var rvu sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT state, result_valid_until FROM requests WHERE id = ?`, requestID).
+		Scan(&rst, &rvu); err != nil {
+		return err
+	}
+	live := rst == ReqApproved && (!rvu.Valid || rvu.Int64 > toMS(s.now()))
+	if !live {
+		// Rejected, lapsed or ended: revoked, and the request closes. A
+		// failure's reason stays on record.
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET installed = NULL, artifact_enc = NULL WHERE id = ?`, gid); err != nil {
+			return err
+		}
+		if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateRevoked, prev); err != nil {
+			return err
+		}
+		if rst == ReqApproved || rst == ReqRejected {
+			return s.closeTx(ctx, tx, System, requestID, nil, "grant revoked")
+		}
+		return nil
+	}
+	// Still approved. The cleanup after a failed grant or update (its last
+	// grant/update task failed) leaves the grant failed, so Retry is
+	// offered; otherwise it was approved again while the revoke ran, and is
+	// provisioned afresh.
 	var lastFailed bool
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT state = 'failed' FROM grant_tasks
 		WHERE grant_id = ? AND kind != 'revoke' ORDER BY seq DESC LIMIT 1), 0)`, gid).Scan(&lastFailed); err != nil {
@@ -244,32 +268,10 @@ func (s *Store) finishRevoke(ctx context.Context, tx *sql.Tx, gid, requestID, pr
 		gid); err != nil {
 		return err
 	}
-	// Approved again while the revoke ran: provision afresh rather than
-	// closing an approved request.
-	var rst string
-	var rvu sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT state, result_valid_until FROM requests WHERE id = ?`, requestID).
-		Scan(&rst, &rvu); err != nil {
+	if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateProvisioning, prev); err != nil {
 		return err
 	}
-	if rst == ReqApproved && (!rvu.Valid || rvu.Int64 > toMS(s.now())) {
-		if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateProvisioning, prev); err != nil {
-			return err
-		}
-		return s.queueTask(ctx, tx, gid, workflow.KindGrant)
-	}
-	if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateRevoked, prev); err != nil {
-		return err
-	}
-	// A workflow-backed request closes itself when its grant is revoked.
-	var st string
-	if err := tx.QueryRowContext(ctx, `SELECT state FROM requests WHERE id = ?`, requestID).Scan(&st); err != nil {
-		return err
-	}
-	if st == ReqApproved || st == ReqRejected {
-		return s.closeTx(ctx, tx, System, requestID, nil, "grant revoked")
-	}
-	return nil
+	return s.queueTask(ctx, tx, gid, workflow.KindGrant)
 }
 
 // ---- Executor API ----
@@ -636,11 +638,16 @@ func (s *Store) failStuckTasks(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	const reason = "no executor completed the task within the retry limit"
+	failed := map[string]bool{}
 	for _, l := range ls {
 		if _, err := tx.ExecContext(ctx, `UPDATE grant_tasks SET state = 'failed', done_at = ?, lease_id = NULL, last_error = ?
 			WHERE id = ?`, toMS(now), reason, l.taskID); err != nil {
 			return err
 		}
+		if failed[l.grantID] {
+			continue // one failure (audit, event, cleanup) per grant
+		}
+		failed[l.grantID] = true
 		if err := s.failGrant(ctx, tx, l, reason); err != nil {
 			return err
 		}

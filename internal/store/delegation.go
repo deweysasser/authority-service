@@ -213,9 +213,13 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 					return 0, err
 				}
 			}
-			if err := s.emit(ctx, tx, Event{Kind: EvAssigned, RequestID: reqID, Seat: seats[i].no,
-				Actor: newAssignee, PrevActor: seats[i].assignee}); err != nil {
-				return 0, err
+			// Only a pending request asks its new assignee to vote; on a
+			// resolved one the seat just moves (audited above).
+			if state == ReqPending {
+				if err := s.emit(ctx, tx, Event{Kind: EvAssigned, RequestID: reqID, Seat: seats[i].no,
+					Actor: newAssignee, PrevActor: seats[i].assignee}); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
