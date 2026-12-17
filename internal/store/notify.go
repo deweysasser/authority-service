@@ -584,7 +584,9 @@ func (s *Store) notifyActor(ctx context.Context, tx *sql.Tx, actorID string, n N
 		}
 		chans = append(chans, c)
 	}
-	rows.Close()
+	if err := closeRows(rows); err != nil {
+		return err
+	}
 	body, _ := json.Marshal(n)
 	for _, c := range chans {
 		if !urgent && priorityRank(priority) < priorityRank(c.min) {

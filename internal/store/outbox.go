@@ -234,7 +234,11 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 				list = append(list, due{req: id, seat: seat, actor: actor, kind: fmt.Sprintf("remind-%d", k)})
 			}
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
 		rows, err = tx.QueryContext(ctx, `SELECT id, result_valid_until FROM requests
 			WHERE state IN ('approved', 'closed')
 			  AND result_valid_until IS NOT NULL AND result_valid_until > ? AND result_valid_until <= ?`,

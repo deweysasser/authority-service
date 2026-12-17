@@ -49,6 +49,9 @@ type Executor struct {
 // New prepares an executor: it loads state, builds instances and learns
 // its id from the server.
 func New(ctx context.Context, o Options) (*Executor, error) {
+	if o.Config == nil || o.API == nil {
+		return nil, errors.New("executor: Config and API are required")
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}

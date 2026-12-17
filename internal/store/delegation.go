@@ -149,7 +149,9 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 		}
 		in[no-1].Skip[a] = true
 	}
-	_ = rows.Close()
+	if err := closeRows(rows); err != nil {
+		return 0, err
+	}
 	rows, err = tx.QueryContext(ctx, `SELECT DISTINCT seat_no, actor_id FROM votes WHERE request_id = ?`, reqID)
 	if err != nil {
 		return 0, err
@@ -163,7 +165,9 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 		}
 		voted[no-1][a] = true
 	}
-	_ = rows.Close()
+	if err := closeRows(rows); err != nil {
+		return 0, err
+	}
 
 	ai := newActorInfo(ctx, tx)
 	routable := ai.active

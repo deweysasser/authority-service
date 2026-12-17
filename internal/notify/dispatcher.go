@@ -166,18 +166,25 @@ func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 	}
 	err := redact(d.deliver(ctx, it, log))
 	now := d.cfg.Now()
+	// Record the outcome even if delivery used up the timeout or we are
+	// shutting down: a sent message left unmarked is sent again.
+	bctx, bcancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer bcancel()
+	book := func(what string, err error) {
+		if err != nil {
+			log.Error().Err(err).Msg("outbox " + what)
+		}
+	}
 	var defer_ deferUntil
 	switch {
 	case errors.As(err, &defer_):
-		_ = d.st.DeferOutbox(ctx, it.ID, defer_.at)
+		book("defer", d.st.DeferOutbox(bctx, it.ID, defer_.at))
 		return
 	case errors.Is(err, errDropped):
-		_ = d.st.CompleteOutbox(ctx, it.ID)
+		book("complete", d.st.CompleteOutbox(bctx, it.ID))
 		return
 	case err == nil:
-		if cerr := d.st.CompleteOutbox(ctx, it.ID); cerr != nil {
-			log.Error().Err(cerr).Msg("outbox complete")
-		}
+		book("complete", d.st.CompleteOutbox(bctx, it.ID))
 		d.count(it, kind, "ok")
 		if it.Target == "callback" {
 			log.Info().Str("event", "callback.sent").Msg("callback.sent")
@@ -188,12 +195,12 @@ func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 	}
 	var perm errPermanent
 	if errors.As(err, &perm) || now.Sub(it.CreatedAt) >= d.cfg.MaxAge {
-		_ = d.st.FailOutbox(ctx, it.ID, err.Error())
+		book("fail", d.st.FailOutbox(bctx, it.ID, err.Error()))
 		d.count(it, kind, "failed")
 		log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Str("event", "notify.failed").Msg("notify.failed")
 		return
 	}
-	_ = d.st.RetryOutbox(ctx, it.ID, err.Error(), now.Add(backoff(it.Attempts)))
+	book("retry", d.st.RetryOutbox(bctx, it.ID, err.Error(), now.Add(backoff(it.Attempts))))
 	d.count(it, kind, "retry")
 	log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Str("event", "notify.retry").Msg("notify.retry")
 }

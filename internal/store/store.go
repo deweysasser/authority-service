@@ -360,3 +360,11 @@ func (s *Store) Ping(ctx context.Context) error {
 		return err
 	})
 }
+
+// closeRows closes rows and reports an error that ended iteration early,
+// so a partial result is never taken for the whole.
+func closeRows(rows *sql.Rows) error {
+	err := rows.Err()
+	_ = rows.Close()
+	return err
+}

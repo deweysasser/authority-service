@@ -399,8 +399,11 @@ func (s *Store) leaseFor(ctx context.Context, tx *sql.Tx, executorID, leaseID st
 		FROM grant_tasks t JOIN grants g ON g.id = t.grant_id JOIN workflow_instances i ON i.id = g.instance_id
 		WHERE t.lease_id = ? AND t.executor_id = ? AND t.state = 'leased'`, leaseID, executorID).
 		Scan(&l.taskID, &l.grantID, &l.requestID, &l.kind, &l.instance, &l.gstate, &l.attempts, &exp, &created, &l.current)
-	if err != nil || exp < toMS(s.now()) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && exp < toMS(s.now())) {
 		return lease{}, ErrLeaseGone
+	}
+	if err != nil {
+		return lease{}, err // a database error is not a lost lease
 	}
 	l.created = fromMS(created)
 	return l, nil
@@ -587,7 +590,9 @@ func (s *Store) RunGrantTimers(ctx context.Context) error {
 			}
 			ps = append(ps, p)
 		}
-		rows.Close()
+		if err := closeRows(rows); err != nil {
+			return err
+		}
 		for _, p := range ps {
 			if err := s.audit(ctx, tx, System, "grant.revoke_fail", "request", p.r, map[string]any{"grant": p.g}); err != nil {
 				return err
@@ -805,7 +810,13 @@ func (s *Store) RetryGrant(ctx context.Context, p Principal, isAdmin bool, reque
 
 // GrantStats feeds approval_grants and approval_grants_revoke_failed.
 func (s *Store) GrantStats(ctx context.Context) (map[[2]string]int, int, error) {
-	rows, err := s.r.QueryContext(ctx, `SELECT i.name, g.state, count(*) FROM grants g
+	return grantCounts(ctx, s.r)
+}
+
+// grantCounts counts live grants by instance and state, and the
+// revoke_failed total.
+func grantCounts(ctx context.Context, q Querier) (map[[2]string]int, int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT i.name, g.state, count(*) FROM grants g
 		JOIN workflow_instances i ON i.id = g.instance_id WHERE g.state != 'revoked' GROUP BY i.name, g.state`)
 	if err != nil {
 		return nil, 0, err
@@ -830,27 +841,15 @@ func (s *Store) GrantStats(ctx context.Context) (map[[2]string]int, int, error) 
 // grantGauges adds approval_grants, approval_grants_revoke_failed,
 // approval_executors and approval_executor_last_seen_seconds (spec §12).
 func (s *Store) grantGauges(ctx context.Context, q Querier, st *Stats) error {
-	rows, err := q.QueryContext(ctx, `SELECT i.name, g.state, count(*) FROM grants g
-		JOIN workflow_instances i ON i.id = g.instance_id WHERE g.state != 'revoked' GROUP BY i.name, g.state`)
+	counts, failed, err := grantCounts(ctx, q)
 	if err != nil {
 		return err
 	}
-	failed := 0
-	for rows.Next() {
-		var inst, state string
-		var n int
-		if err := rows.Scan(&inst, &state, &n); err != nil {
-			rows.Close()
-			return err
-		}
-		st.Extra[fmt.Sprintf(`approval_grants{instance=%q,state=%q}`, inst, state)] = float64(n)
-		if state == workflow.StateRevokeFailed {
-			failed += n
-		}
+	for k, n := range counts {
+		st.Extra[fmt.Sprintf(`approval_grants{instance=%q,state=%q}`, k[0], k[1])] = float64(n)
 	}
-	rows.Close()
 	st.Extra["approval_grants_revoke_failed"] = float64(failed)
-	rows, err = q.QueryContext(ctx, `SELECT name, state, last_seen_at FROM executors`)
+	rows, err := q.QueryContext(ctx, `SELECT name, state, last_seen_at FROM executors`)
 	if err != nil {
 		return err
 	}
