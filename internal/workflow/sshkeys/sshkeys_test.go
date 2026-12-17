@@ -1,0 +1,388 @@
+//go:build unix
+
+package sshkeys
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/ssh"
+	"gopkg.in/yaml.v3"
+
+	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/approval-service/internal/workflow"
+)
+
+var t0 = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+func pubKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pk, err := ssh.NewPublicKey(pub)
+	require.NoError(t, err)
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pk)))
+}
+
+// fixture is an instance with two hosts, each with its own root dir.
+type fixture struct {
+	k    *Keys
+	root string
+}
+
+func (f *fixture) file(host, account string) string {
+	return filepath.Join(f.root, host, account, ".ssh", "authorized_keys")
+}
+
+func (f *fixture) read(t *testing.T, host, account string) string {
+	t.Helper()
+	b, err := os.ReadFile(f.file(host, account))
+	if os.IsNotExist(err) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(b)
+}
+
+func (f *fixture) write(t *testing.T, host, account, content string) {
+	t.Helper()
+	p := f.file(host, account)
+	require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o700))
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+}
+
+// shim stands in for ssh: it ignores options and the destination and
+// runs the remote command locally.
+const shim = `#!/bin/sh
+for last; do :; done
+exec sh -c "$last"
+`
+
+func newFixture(t *testing.T, remote bool, extra string) *fixture {
+	t.Helper()
+	root := t.TempDir()
+	hostCfg := func(name string) string {
+		tmpl := filepath.Join(root, name, "{account}", ".ssh", "authorized_keys")
+		if remote {
+			return fmt.Sprintf("  %s: {ssh: \"admin@%s.internal\", authorized_keys: %q}\n", name, name, tmpl)
+		}
+		return fmt.Sprintf("  %s: {local: true, authorized_keys: %q}\n", name, tmpl)
+	}
+	cfg := "hosts:\n" + hostCfg("db-1") + hostCfg("db-2") + "accounts: [app, deploy, root]\n"
+	if remote {
+		dir := t.TempDir()
+		sh := filepath.Join(dir, "fake-ssh")
+		require.NoError(t, os.WriteFile(sh, []byte(shim), 0o755))
+		cfg += fmt.Sprintf("ssh_command: [%q, \"-o\", \"BatchMode=yes\"]\n", sh)
+	}
+	cfg += extra
+	k, err := New(workflow.Env{
+		Instance: "prod-keys",
+		Decode:   func(v any) error { return yaml.Unmarshal([]byte(cfg), v) },
+		StateDir: t.TempDir(),
+		Now:      func() time.Time { return t0 },
+	})
+	require.NoError(t, err)
+	return &fixture{k: k, root: root}
+}
+
+func vals(t *testing.T, m map[string]any) scope.Values {
+	t.Helper()
+	out := scope.Values{}
+	for k, v := range m {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		out[k] = b
+	}
+	return out
+}
+
+func task(t *testing.T, id, key string, sc map[string]any) workflow.Task {
+	vu := t0.Add(2 * time.Hour)
+	return workflow.Task{
+		Kind: workflow.KindGrant, GrantID: id, RequestID: "req-" + id, Instance: "prod-keys",
+		Type: TypeName, Scope: vals(t, sc), ValidUntil: &vu, PublicKey: key,
+		Requester: workflow.Requester{Name: "alice", Kind: "human"},
+	}
+}
+
+func modes(t *testing.T, fn func(t *testing.T, remote bool)) {
+	t.Run("local", func(t *testing.T) { fn(t, false) })
+	t.Run("remote", func(t *testing.T) { fn(t, true) })
+}
+
+func countTag(s, id string) int {
+	n := 0
+	for _, l := range strings.Split(s, "\n") {
+		if tag, ok := lineTag(l); ok && tag == id {
+			n++
+		}
+	}
+	return n
+}
+
+func TestGrantLineFormatAndIdempotency(t *testing.T) {
+	modes(t, func(t *testing.T, remote bool) {
+		f := newFixture(t, remote, "from: \"10.0.0.0/8\"\n")
+		key := pubKey(t)
+		f.write(t, "db-1", "app", "ssh-ed25519 AAAAuntagged admin@laptop\n")
+		tk := task(t, "g1", key+" alice@laptop", map[string]any{
+			"hosts": []string{"db-1", "db-2"}, "account": "app", "pty": true, "port_forwarding": false,
+		})
+		ctx := context.Background()
+		out, err := f.k.Grant(ctx, tk)
+		require.NoError(t, err)
+		_, err = f.k.Grant(ctx, tk) // twice
+		require.NoError(t, err)
+
+		want := `restrict,expiry-time="20261217140000Z",pty,from="10.0.0.0/8" ` + key + " approval:g1"
+		assert.Equal(t, "ssh-ed25519 AAAAuntagged admin@laptop\n"+want+"\n", f.read(t, "db-1", "app"))
+		assert.Equal(t, want+"\n", f.read(t, "db-2", "app"))
+		assert.Equal(t, "", f.read(t, "db-1", "deploy"))
+
+		st, err := os.Stat(f.file("db-2", "app"))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+		dst, err := os.Stat(filepath.Dir(f.file("db-2", "app")))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), dst.Mode().Perm())
+
+		var in Installed
+		require.NoError(t, json.Unmarshal(out.Installed, &in))
+		assert.Equal(t, Installed{Hosts: []string{"db-1", "db-2"}, Account: "app"}, in)
+		assert.NotContains(t, string(out.Installed), "AAAA")
+	})
+}
+
+func TestNoNativeExpiry(t *testing.T) {
+	f := newFixture(t, false, "native_expiry: false\n")
+	assert.Equal(t, workflow.Caps{NativeExpiry: false, EarlyEnd: workflow.EarlyEndYes}, f.k.Caps())
+	key := pubKey(t)
+	_, err := f.k.Grant(context.Background(), task(t, "g1", key, map[string]any{"hosts": []string{"db-1"}, "account": "deploy", "port_forwarding": true}))
+	require.NoError(t, err)
+	assert.Equal(t, "restrict,port-forwarding "+key+" approval:g1\n", f.read(t, "db-1", "deploy"))
+
+	f2 := newFixture(t, false, "")
+	assert.Equal(t, workflow.Caps{NativeExpiry: true, EarlyEnd: workflow.EarlyEndYes}, f2.k.Caps())
+}
+
+func TestRevokeTwiceAndFromInstalledOnly(t *testing.T) {
+	modes(t, func(t *testing.T, remote bool) {
+		f := newFixture(t, remote, "")
+		ctx := context.Background()
+		key := pubKey(t)
+		f.write(t, "db-1", "deploy", "ssh-rsa AAAAkeep me\n")
+		out, err := f.k.Grant(ctx, task(t, "g1", key, map[string]any{"hosts": []string{"db-1", "db-2"}, "account": "deploy"}))
+		require.NoError(t, err)
+		_, err = f.k.Grant(ctx, task(t, "g2", pubKey(t), map[string]any{"hosts": []string{"db-1"}, "account": "deploy"}))
+		require.NoError(t, err)
+
+		// The executor's own deadline revoke: only GrantID, Instance, Installed.
+		rv := workflow.Task{GrantID: "g1", Instance: "prod-keys", Installed: out.Installed}
+		require.NoError(t, f.k.Revoke(ctx, rv))
+		require.NoError(t, f.k.Revoke(ctx, rv))
+		assert.Equal(t, 0, countTag(f.read(t, "db-1", "deploy"), "g1"))
+		assert.Equal(t, 1, countTag(f.read(t, "db-1", "deploy"), "g2"))
+		assert.Contains(t, f.read(t, "db-1", "deploy"), "ssh-rsa AAAAkeep me\n")
+		assert.Equal(t, "", f.read(t, "db-2", "deploy"))
+	})
+}
+
+func TestRevokeWithoutInstalledSweeps(t *testing.T) {
+	f := newFixture(t, false, "")
+	ctx := context.Background()
+	_, err := f.k.Grant(ctx, task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"db-2"}, "account": "root"}))
+	require.NoError(t, err)
+	require.NoError(t, f.k.Revoke(ctx, workflow.Task{GrantID: "g1"}))
+	assert.Equal(t, 0, countTag(f.read(t, "db-2", "root"), "g1"))
+	// Nothing was created where nothing was installed.
+	_, err = os.Stat(f.file("db-1", "app"))
+	assert.True(t, os.IsNotExist(err))
+}
+
+func TestUpdateNarrowsHostsAndChangesAccount(t *testing.T) {
+	modes(t, func(t *testing.T, remote bool) {
+		f := newFixture(t, remote, "")
+		ctx := context.Background()
+		key := pubKey(t)
+		out, err := f.k.Grant(ctx, task(t, "g1", key, map[string]any{"hosts": []string{"db-1", "db-2"}, "account": "deploy", "pty": true}))
+		require.NoError(t, err)
+
+		up := task(t, "g1", key, map[string]any{"hosts": []string{"db-1"}, "account": "deploy", "pty": false})
+		up.Kind = workflow.KindUpdate
+		vu := t0.Add(time.Hour)
+		up.ValidUntil = &vu
+		up.Installed = out.Installed
+		out2, err := f.k.Update(ctx, up)
+		require.NoError(t, err)
+		assert.Equal(t, `restrict,expiry-time="20261217130000Z" `+key+" approval:g1\n", f.read(t, "db-1", "deploy"))
+		assert.Equal(t, "", f.read(t, "db-2", "deploy"))
+		assert.JSONEq(t, `{"hosts":["db-1"],"account":"deploy"}`, string(out2.Installed))
+
+		// Account narrowed: the old account's file loses the line.
+		up2 := task(t, "g1", key, map[string]any{"hosts": []string{"db-1"}, "account": "app"})
+		up2.Installed = out2.Installed
+		_, err = f.k.Update(ctx, up2)
+		require.NoError(t, err)
+		assert.Equal(t, "", f.read(t, "db-1", "deploy"))
+		assert.Equal(t, 1, countTag(f.read(t, "db-1", "app"), "g1"))
+	})
+}
+
+func TestReconcile(t *testing.T) {
+	modes(t, func(t *testing.T, remote bool) {
+		f := newFixture(t, remote, "")
+		ctx := context.Background()
+		_, err := f.k.Grant(ctx, task(t, "live", pubKey(t), map[string]any{"hosts": []string{"db-1"}, "account": "app"}))
+		require.NoError(t, err)
+		orphan := `restrict ssh-ed25519 AAAAorphan approval:orphan-id`
+		f.write(t, "db-1", "app", f.read(t, "db-1", "app")+"ssh-ed25519 AAAAhuman bob@host\n"+orphan+"\n")
+		f.write(t, "db-2", "root", "# comment\n"+orphan+"\n\nssh-rsa AAAAx approval-but-not-a-tag\n")
+
+		removed, err := f.k.Reconcile(ctx, map[string]bool{"live": true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"orphan-id"}, removed)
+		got := f.read(t, "db-1", "app")
+		assert.Equal(t, 1, countTag(got, "live"))
+		assert.Contains(t, got, "ssh-ed25519 AAAAhuman bob@host\n")
+		assert.NotContains(t, got, "orphan")
+		assert.Equal(t, "# comment\n\nssh-rsa AAAAx approval-but-not-a-tag\n", f.read(t, "db-2", "root"))
+
+		removed, err = f.k.Reconcile(ctx, map[string]bool{"live": true})
+		require.NoError(t, err)
+		assert.Empty(t, removed)
+
+		removed, err = f.k.Reconcile(ctx, map[string]bool{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"live"}, removed)
+		assert.Equal(t, "ssh-ed25519 AAAAhuman bob@host\n", f.read(t, "db-1", "app"))
+	})
+}
+
+func TestLocalLimitsArePermanent(t *testing.T) {
+	f := newFixture(t, false, "")
+	ctx := context.Background()
+	key := pubKey(t)
+	past := t0.Add(-time.Minute)
+	cases := map[string]func(tk *workflow.Task){
+		"unknown host": func(tk *workflow.Task) {
+			tk.Scope = vals(t, map[string]any{"hosts": []string{"db-9"}, "account": "app"})
+		},
+		"no hosts": func(tk *workflow.Task) { tk.Scope = vals(t, map[string]any{"account": "app"}) },
+		"unknown account": func(tk *workflow.Task) {
+			tk.Scope = vals(t, map[string]any{"hosts": []string{"db-1"}, "account": "admin"})
+		},
+		"no valid_until": func(tk *workflow.Task) { tk.ValidUntil = nil },
+		"past":           func(tk *workflow.Task) { tk.ValidUntil = &past },
+		"bad grant id":   func(tk *workflow.Task) { tk.GrantID = "x\napproval:y" },
+		"no key":         func(tk *workflow.Task) { tk.PublicKey = "" },
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			tk := task(t, "g1", key, map[string]any{"hosts": []string{"db-1"}, "account": "app"})
+			mut(&tk)
+			_, err := f.k.Grant(ctx, tk)
+			require.Error(t, err)
+			assert.True(t, workflow.IsPermanent(err), err)
+			_, err = f.k.Update(ctx, tk)
+			assert.True(t, workflow.IsPermanent(err), err)
+		})
+	}
+	_, err := os.Stat(filepath.Join(f.root, "db-1"))
+	assert.True(t, os.IsNotExist(err), "nothing written")
+}
+
+func TestKeySmuggling(t *testing.T) {
+	key := pubKey(t)
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	signer, _ := ssh.NewSignerFromKey(priv)
+	spk, _ := ssh.NewPublicKey(pub)
+	cert := &ssh.Certificate{Key: spk, CertType: ssh.UserCert, ValidPrincipals: []string{"root"}, ValidBefore: ssh.CertTimeInfinity}
+	require.NoError(t, cert.SignCert(rand.Reader, signer))
+	certLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(cert)))
+
+	bad := map[string]string{
+		"command option":   `command="/bin/sh" ` + key,
+		"options":          `no-pty,permitopen="*:*" ` + key,
+		"embedded newline": key + " x\nssh-ed25519 AAAAevil approval:other",
+		"second key":       key + "\r\n" + key,
+		"certificate":      certLine,
+		"garbage":          "not a key",
+		"nul":              key + "\x00",
+	}
+	for name, s := range bad {
+		_, err := ParsePublicKey(s)
+		assert.Error(t, err, name)
+	}
+	// A comment, even one that looks like a tag or options, is dropped.
+	got, err := ParsePublicKey("  " + key + ` approval:other-grant command="x"  `)
+	require.NoError(t, err)
+	assert.Equal(t, key, got)
+
+	f := newFixture(t, false, "")
+	_, err = f.k.Grant(context.Background(), task(t, "g1", `command="/bin/sh" `+key, map[string]any{"hosts": []string{"db-1"}, "account": "app"}))
+	assert.True(t, workflow.IsPermanent(err))
+	_, err = f.k.Grant(context.Background(), task(t, "g1", key+" approval:victim", map[string]any{"hosts": []string{"db-1"}, "account": "app"}))
+	require.NoError(t, err)
+	content := f.read(t, "db-1", "app")
+	assert.Equal(t, 0, countTag(content, "victim"))
+	assert.Equal(t, 1, strings.Count(content, "\n"))
+}
+
+func TestConfigValidation(t *testing.T) {
+	bad := map[string]string{
+		"no hosts":         "accounts: [app]\n",
+		"no accounts":      "hosts: {h: {local: true}}\n",
+		"both":             "hosts: {h: {local: true, ssh: a@b}}\naccounts: [app]\n",
+		"neither":          "hosts: {h: {}}\naccounts: [app]\n",
+		"option dest":      "hosts: {h: {ssh: \"-oProxyCommand=x\"}}\naccounts: [app]\n",
+		"bad account":      "hosts: {h: {local: true}}\naccounts: [\"../etc\"]\n",
+		"relative path":    "hosts: {h: {local: true}}\naccounts: [app]\nauthorized_keys: keys\n",
+		"no placeholder":   "hosts: {h: {local: true}}\naccounts: [app, root]\nauthorized_keys: /x/keys\n",
+		"bad from":         "hosts: {h: {local: true}}\naccounts: [app]\nfrom: 'nope'\n",
+		"quote in from":    "hosts: {h: {local: true}}\naccounts: [app]\nfrom: '10.0.0.0/8\" ,command=\"x'\n",
+		"bad timeout":      "hosts: {h: {local: true}}\naccounts: [app]\ntimeout: soon\n",
+		"bad host path":    "hosts: {h: {local: true, authorized_keys: rel}}\naccounts: [app]\n",
+		"duplicate accnts": "hosts: {h: {local: true}}\naccounts: [app, app]\n",
+	}
+	for name, cfg := range bad {
+		_, err := workflow.New(TypeName, workflow.Env{Decode: func(v any) error { return yaml.Unmarshal([]byte(cfg), v) }})
+		assert.Error(t, err, name)
+	}
+	_, err := workflow.New(TypeName, workflow.Env{Decode: func(v any) error {
+		return yaml.Unmarshal([]byte("hosts: {h: {ssh: admin@h}}\naccounts: [app]\nfrom: 10.0.0.0/8,192.168.1.1\n"), v)
+	}})
+	assert.NoError(t, err)
+}
+
+func TestRemoteFailureReportsStderr(t *testing.T) {
+	dir := t.TempDir()
+	sh := filepath.Join(dir, "fake-ssh")
+	require.NoError(t, os.WriteFile(sh, []byte("#!/bin/sh\necho 'connection refused\x1b[31m' >&2\nexit 255\n"), 0o755))
+	cfg := fmt.Sprintf("hosts: {h: {ssh: a@h}}\naccounts: [app]\nauthorized_keys: %s/{account}\nssh_command: [%q]\n", dir, sh)
+	k, err := New(workflow.Env{Decode: func(v any) error { return yaml.Unmarshal([]byte(cfg), v) }, Now: func() time.Time { return t0 }})
+	require.NoError(t, err)
+	_, err = k.Grant(context.Background(), task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"h"}, "account": "app"}))
+	require.Error(t, err)
+	assert.False(t, workflow.IsPermanent(err))
+	assert.Contains(t, err.Error(), "connection refused")
+	assert.NotContains(t, err.Error(), "\x1b")
+	assert.NotContains(t, err.Error(), "AAAA")
+}
+
+func TestRemoteCommandIsConstant(t *testing.T) {
+	// Request data never reaches argv: the remote command is the same
+	// constant for every edit.
+	assert.NotContains(t, remoteCommand, "approval:g")
+	assert.True(t, strings.HasPrefix(remoteCommand, "sh -c '"))
+}
