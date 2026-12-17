@@ -332,3 +332,36 @@ func TestReconcileKeepsGrantInstalledDuringList(t *testing.T) {
 	assert.Contains(t, got, "approval:fresh-1", "installed during the list: kept")
 	assert.NotContains(t, got, "approval:gone-1", "recorded before, not listed: removed")
 }
+
+// TestDeadlineRevokeBacksOff: a deadline revoke that keeps failing is
+// retried with growing delays, not every second, and is retried once due.
+func TestDeadlineRevokeBacksOff(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newEnv(t, time.Hour)
+	ctx := context.Background()
+	id := e.request(t, 20*time.Minute)
+	e.step(t)
+	g, err := e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+	dir := filepath.Dir(e.keys)
+	require.NoError(t, os.Chmod(dir, 0o500)) // the revoke can't rewrite the file
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	e.clk.Add(21 * time.Minute)
+	e.ex.RunDeadlines(ctx)
+	r1 := e.ex.retryAt[g.ID]
+	require.Equal(t, 5*time.Second, r1.delay)
+	e.ex.RunDeadlines(ctx) // too soon: skipped
+	assert.Equal(t, r1, e.ex.retryAt[g.ID])
+	e.clk.Add(6 * time.Second)
+	e.ex.RunDeadlines(ctx)
+	assert.Equal(t, 10*time.Second, e.ex.retryAt[g.ID].delay, "doubled")
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	e.clk.Add(11 * time.Second)
+	e.ex.RunDeadlines(ctx)
+	_, ok := e.ex.State().Get(g.ID)
+	assert.False(t, ok, "revoked once it could be")
+	assert.NotContains(t, e.ex.retryAt, g.ID)
+}

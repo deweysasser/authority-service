@@ -205,7 +205,14 @@ service account has, can become principals. `reserved` lists further names
 account controls *as that account* (`runuser`, `setpriv` or `su`), so nothing
 the account plants there (a symlink, say) is followed with root's rights. Root
 edits in place only in a root-owned directory nobody else can write, e.g.
-`AuthorizedKeysFile /etc/ssh/keys/%u`. Locks are waited on for at most 60s.
+`AuthorizedKeysFile /etc/ssh/keys/%u`. Locks are waited on for at most 20s.
+Remote hosts need a POSIX login shell for the ssh user (not csh/tcsh), and
+for the drop to the account, `runuser`, `setpriv` or util-linux `su`
+(macOS/BSD `su` won't do).
+
+Run one executor per workflow instance: executors in a group share the
+task queue safely (leases are fenced), but two executors reconciling the
+same instance may each see the other's fresh grant as an orphan.
 
 **Verified approvals** (`workflows put … --evidence`, spec §9.6): every human
 approval on that instance goes through a fresh IdP sign-in whose OIDC nonce is a

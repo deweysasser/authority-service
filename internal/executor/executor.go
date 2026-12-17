@@ -46,7 +46,20 @@ type Executor struct {
 	locks map[string]*sync.Mutex
 
 	verifiers evidenceVerifiers
+
+	// retryAt backs off deadline revokes that keep failing (RunDeadlines
+	// runs every second): grant id -> next try and current delay.
+	retryAt map[string]deadlineRetry
 }
+
+type deadlineRetry struct {
+	at    time.Time
+	delay time.Duration
+}
+
+// maxDeadlineBackoff caps the wait between retries of a failing deadline
+// revoke.
+const maxDeadlineBackoff = 5 * time.Minute
 
 // New prepares an executor: it loads state, builds instances and learns
 // its id from the server.
@@ -75,7 +88,7 @@ func New(ctx context.Context, o Options) (*Executor, error) {
 			return nil, err
 		}
 	}
-	e := &Executor{o: o, state: st, locks: map[string]*sync.Mutex{}}
+	e := &Executor{o: o, state: st, locks: map[string]*sync.Mutex{}, retryAt: map[string]deadlineRetry{}}
 	for name := range o.Types {
 		e.locks[name] = &sync.Mutex{}
 	}
@@ -339,10 +352,16 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 
 // RunDeadlines revokes, on the executor's own clock, every grant whose
 // valid_until has passed (layer 2: works without the server).
+// Failing revokes back off up to maxDeadlineBackoff. Not safe to call
+// concurrently (the deadline loop is its one caller).
 func (e *Executor) RunDeadlines(ctx context.Context) {
-	for id, g := range e.state.Due(e.o.Now()) {
+	now := e.o.Now()
+	for id, g := range e.state.Due(now) {
 		typ, ok := e.o.Types[g.Instance]
 		if !ok {
+			continue
+		}
+		if r, ok := e.retryAt[id]; ok && now.Before(r.at) {
 			continue
 		}
 		mu := e.locks[g.Instance]
@@ -352,9 +371,14 @@ func (e *Executor) RunDeadlines(ctx context.Context) {
 		mu.Unlock()
 		log := e.o.Log.With().Str("instance", g.Instance).Str("grant", id).Logger()
 		if err != nil {
-			log.Error().Err(err).Msg("deadline revoke failed; retrying")
+			r := e.retryAt[id]
+			r.delay = min(max(2*r.delay, 5*time.Second), maxDeadlineBackoff)
+			r.at = now.Add(r.delay)
+			e.retryAt[id] = r
+			log.Error().Err(err).Dur("retry_in", r.delay).Msg("deadline revoke failed; retrying")
 			continue
 		}
+		delete(e.retryAt, id)
 		if err := e.state.Delete(id); err != nil {
 			log.Error().Err(err).Msg("saving state")
 		}
