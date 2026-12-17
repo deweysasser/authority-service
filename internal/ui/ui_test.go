@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -43,6 +44,29 @@ type uienv struct {
 	idp    *oidctest.IdP
 	base   string
 	client store.Client
+	logs   *lockedBuffer // every server log line, for the golden log test
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// logger writes to the test log and e.logs.
+func (e *uienv) logger() zerolog.Logger {
+	return zerolog.New(io.MultiWriter(zerolog.NewTestWriter(e.t), e.logs))
 }
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
@@ -65,7 +89,9 @@ func newEnv(t *testing.T, maxAuthAge time.Duration, opts ...func(*Config)) *uien
 
 	ts := httptest.NewUnstartedServer(nil)
 	base := "http://" + ts.Listener.Addr().String()
-	srv := server.New(server.Config{Store: st, PublicURL: base, Logger: zerolog.New(zerolog.NewTestWriter(t)), MaxAuthAge: maxAuthAge})
+	logs := &lockedBuffer{}
+	srv := server.New(server.Config{Store: st, PublicURL: base, Logger: zerolog.New(io.MultiWriter(zerolog.NewTestWriter(t), logs)),
+		MaxAuthAge: maxAuthAge})
 	o, err := auth.NewOIDC(ctx, auth.OIDCConfig{Issuer: idp.URL, ClientID: idp.ClientID, ClientSecret: "s",
 		RedirectURL: base + "/auth/callback"})
 	require.NoError(t, err)
@@ -78,7 +104,7 @@ func newEnv(t *testing.T, maxAuthAge time.Duration, opts ...func(*Config)) *uien
 	ts.Config.Handler = srv.Handler()
 	ts.Start()
 	t.Cleanup(ts.Close)
-	return &uienv{t: t, st: st, idp: idp, base: base, client: cl, clk: clk}
+	return &uienv{t: t, st: st, idp: idp, base: base, client: cl, clk: clk, logs: logs}
 }
 
 func (e *uienv) browser() *http.Client {

@@ -147,7 +147,7 @@ func permanent(err error) error { return errPermanent{err} }
 func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	log := d.cfg.Logger.With().Int64("outbox_id", it.ID).Str("event", it.Event).Str("target", it.Target).Logger()
+	log := d.cfg.Logger.With().Int64("outbox_id", it.ID).Str("notification", it.Event).Str("target", it.Target).Logger()
 	kind := it.Target
 	if it.Channel != nil {
 		kind = it.Channel.Kind
@@ -168,9 +168,9 @@ func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 		}
 		d.count(it, kind, "ok")
 		if it.Target == "callback" {
-			log.Info().Msg("callback.sent")
+			log.Info().Str("event", "callback.sent").Msg("callback.sent")
 		} else {
-			log.Info().Str("channel", kind).Msg("notify.sent")
+			log.Info().Str("event", "notify.sent").Str("channel", kind).Msg("notify.sent")
 		}
 		return
 	}
@@ -178,12 +178,12 @@ func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 	if errors.As(err, &perm) || now.Sub(it.CreatedAt) >= d.cfg.MaxAge {
 		_ = d.st.FailOutbox(ctx, it.ID, err.Error())
 		d.count(it, kind, "failed")
-		log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Msg("notify.failed")
+		log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Str("event", "notify.failed").Msg("notify.failed")
 		return
 	}
 	_ = d.st.RetryOutbox(ctx, it.ID, err.Error(), now.Add(backoff(it.Attempts)))
 	d.count(it, kind, "retry")
-	log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Msg("notify.retry")
+	log.Warn().Err(err).Str("channel", kind).Int("attempts", it.Attempts+1).Str("event", "notify.retry").Msg("notify.retry")
 }
 
 func (d *Dispatcher) count(it store.OutboxItem, kind, result string) {

@@ -162,9 +162,13 @@ func (u *UI) handleCallback(w http.ResponseWriter, r *http.Request) {
 		u.fail(w, r, nil, err)
 		return
 	}
+	ev := "auth.login"
 	if p.MaxAge > 0 {
 		u.srv.Metrics().Inc("approval_step_up_total", "result", "ok")
+		ev = "auth.step_up"
 	}
+	u.log.Info().Str("event", ev).Str("actor_id", actor.ID).Str("state", actor.State).
+		Time("auth_time", id.AuthTime).Bool("evidence", p.Evidence).Msg(ev)
 	u.setSessionCookie(w, tok, u.cfg.SessionTTL)
 	ret := flow.ReturnTo
 	if p.Evidence && p.Restore != nil && p.HumanID == actor.ID {

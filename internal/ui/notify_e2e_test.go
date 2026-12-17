@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -78,7 +77,7 @@ func TestSignalLinkToApproval(t *testing.T) {
 		Guard:  netguard.Config{Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, TLS: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}},
 		Signal: &notify.Signal{RPC: sig.URL, Account: "+15550000000"},
 		Doc:    func(ctx context.Context, id string) (any, error) { return e.st.Request(ctx, id) },
-		Logger: zerolog.New(zerolog.NewTestWriter(t))})
+		Logger: e.logger()})
 
 	// Dana signs in once, adds and verifies her phone.
 	dana := e.browser()
@@ -98,7 +97,7 @@ func TestSignalLinkToApproval(t *testing.T) {
 	cfg, err := e.st.SetCallbacks(ctx, store.Principal{Kind: auth.KindHuman, ID: alice.ID}, "broker", []string{asker.URL + "/"}, false)
 	require.NoError(t, err)
 	req, _, err := e.st.CreateRequest(ctx, e.client.ID, store.NewRequest{To: []string{"dana"}, Title: "Deploy to prod",
-		Question: "Ship it?", Callback: asker.URL + "/hooks/approval",
+		Question: "Ship it?", Justification: "JUSTIFICATION-TEXT", Callback: asker.URL + "/hooks/approval",
 		Scope: store.SchemaScope(scope.Schema{Fields: []scope.Field{{Name: "env", Type: scope.TypeLevel,
 			Values: []string{"staging", "prod"}, Requested: json.RawMessage(`"prod"`)}}})}, "")
 	require.NoError(t, err)
@@ -116,7 +115,7 @@ func TestSignalLinkToApproval(t *testing.T) {
 	assert.Equal(t, lu.Path, final.Path, "back on the request after OIDC")
 	assert.Contains(t, page, req.Code)
 	code2, _, _ = e.post(phone, lu.Path+"/vote", url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"},
-		"choice": {"approve"}, "f.env": {"staging"}})
+		"choice": {"approve"}, "f.env": {"staging"}, "note": {"PRIVATE-NOTE"}})
 	require.Equal(t, http.StatusOK, code2)
 
 	// The callback fails twice, then arrives, signed.
@@ -141,4 +140,19 @@ func TestSignalLinkToApproval(t *testing.T) {
 	assert.Equal(t, "resolved", body.Event)
 	assert.Equal(t, "approved", body.Request.Result.Status)
 	assert.Equal(t, "staging", body.Request.Result.Scope["env"], "narrowed on the phone")
+
+	// Golden log check (spec §12): the events are there; content is not.
+	logs := e.logs.String()
+	for _, ev := range []string{"request.created", "request.routed", "request.vote", "request.result", "auth.login",
+		"notify.sent", "notify.retry", "callback.sent"} {
+		assert.Contains(t, logs, `"event":"`+ev+`"`, ev)
+	}
+	for what, secret := range map[string]string{
+		"phone number": "+15557654321", "question": "Ship it?", "justification": "JUSTIFICATION-TEXT",
+		"note": "PRIVATE-NOTE", "scope value": `"staging"`, "callback secret": cfg.Secret,
+		"verification code": code, "email": "dana@example.com", "JWT": "eyJ", "client token": "apc_",
+		"human token": "aph_", "OIDC code": "code=", "session cookie": "approval_session",
+	} {
+		assert.NotContains(t, logs, secret, "%s in the logs", what)
+	}
 }

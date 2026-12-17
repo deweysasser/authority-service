@@ -99,6 +99,7 @@ func New(cfg Config) *Server {
 		creates:  newLimiter(createInterval, createBurst, cfg.Store.Now)}
 	s.grantView = s.grantDoc
 	cfg.Store.AddListener(s.onEvents)
+	cfg.Store.AddListener(s.logEvents)
 	cfg.Store.AddListener(cfg.Metrics.OnEvents)
 	return s
 }
@@ -145,6 +146,71 @@ func (s *Server) onEvents(evs []store.Event) {
 		}
 	}
 	s.hub.notify(keys...)
+}
+
+// logEvents writes the spec §12 audit-style log lines. Only ids, kinds and
+// statuses: never notes, justification, scope values or addresses.
+func (s *Server) logEvents(evs []store.Event) {
+	for _, e := range evs {
+		var name string
+		switch e.Kind {
+		case store.EvCreated:
+			name = "request.created"
+		case store.EvAssigned:
+			name = "request.routed"
+		case store.EvVote:
+			name = "request.vote"
+		case store.EvResult:
+			name = "request.result"
+			if e.Status == "lapsed" {
+				name = "request.lapsed"
+			}
+		case store.EvWithdrawn, store.EvExpired, store.EvClosed:
+			name = "request." + string(e.Kind)
+		case store.EvEscalated:
+			name = "request.escalated"
+		case store.EvDelegated:
+			name = "delegation.changed"
+		case store.EvGrant:
+			name = "grant.state"
+		case store.EvRevokeAlarm:
+			name = "grant.revoke_failed"
+		case store.EvActorChange:
+			name = "actor.state"
+		default:
+			continue
+		}
+		l := s.cfg.Logger.Info()
+		if e.Kind == store.EvRevokeAlarm {
+			l = s.cfg.Logger.Error()
+		}
+		l = l.Str("event", name)
+		if e.RequestID != "" {
+			l = l.Str("request_id", e.RequestID)
+		}
+		if e.Seat > 0 {
+			l = l.Int("seat", e.Seat)
+		}
+		if e.Actor != "" {
+			l = l.Str("actor_id", e.Actor)
+		}
+		if e.PrevActor != "" {
+			l = l.Str("prev_actor_id", e.PrevActor)
+		}
+		if e.Status != "" {
+			l = l.Str("status", e.Status)
+		}
+		if e.PrevStatus != "" {
+			l = l.Str("prev_status", e.PrevStatus)
+		}
+		if e.Revision > 0 {
+			l = l.Int("revision", e.Revision)
+		}
+		if e.Standing != "" {
+			l = l.Str("standing", e.Standing)
+		}
+		l.Msg(name)
+	}
 }
 
 // Wake notifies long-poll waiters on keys (used by other packages).
