@@ -429,23 +429,24 @@ func (u *UI) handleInbox(w http.ResponseWriter, r *http.Request, rc *reqCtx) err
 	var list []store.Request
 	var err error
 	var next string
+	const page = 50
+	before := r.URL.Query().Get("before")
 	switch tab {
 	case "delegated":
-		list, err = u.st.DelegatedOut(r.Context(), rc.P.ID)
+		list, err = u.st.DelegatedOut(r.Context(), rc.P.ID, before, page)
 	case "open":
-		list, err = u.st.OpenForActor(r.Context(), rc.P.ID)
+		list, err = u.st.OpenForActor(r.Context(), rc.P.ID, before, page)
 	case "history":
-		const page = 50
-		list, err = u.st.VoteHistory(r.Context(), rc.P.ID, r.URL.Query().Get("before"), page)
-		if len(list) == page {
-			next = list[len(list)-1].ID
-		}
+		list, err = u.st.VoteHistory(r.Context(), rc.P.ID, before, page)
 	default:
 		tab = "pending"
 		list, err = u.st.Inbox(r.Context(), rc.P.ID)
 	}
 	if err != nil {
 		return err
+	}
+	if tab != "pending" && len(list) == page {
+		next = list[len(list)-1].ID
 	}
 	u.render(w, r, rc, "inbox", "Inbox", map[string]any{"Tab": tab, "List": list, "Next": next,
 		"Now": u.st.Now(), "Me": rc.P.ID})

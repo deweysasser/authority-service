@@ -22,7 +22,7 @@
   </tbody>
 </table>
 </div>
-{{with .Data.Next}}<p><a href="/inbox?tab=history&amp;before={{.}}">Older</a></p>{{end}}
+{{with .Data.Next}}<p><a href="/inbox?tab={{$.Data.Tab}}&amp;before={{.}}">Older</a></p>{{end}}
 {{else}}
 <p class="muted">Nothing here.</p>
 {{end}}

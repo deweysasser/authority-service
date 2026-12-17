@@ -31,6 +31,9 @@ type Options struct {
 	Wait      time.Duration // long-poll wait (default 30s)
 	Heartbeat time.Duration // default 30s
 	Deadline  time.Duration // deadline check interval (default 1s)
+	// GrantPage is the page size asked of GET /executor/{id}/grants
+	// (0: the server's default). Reconcile always reads every page.
+	GrantPage int
 }
 
 // Executor runs tasks for its configured instances.
@@ -346,6 +349,9 @@ func (e *Executor) reconcileInstance(ctx context.Context, name string) error {
 	active := map[string]bool{}
 	now := e.o.Now()
 	path := fmt.Sprintf("/executor/%s/grants?instance=%s", url.PathEscape(e.id), url.QueryEscape(name))
+	if e.o.GrantPage > 0 {
+		path += fmt.Sprintf("&limit=%d", e.o.GrantPage)
+	}
 	err := e.o.API.All(ctx, path, func(raw json.RawMessage) error {
 		var page struct {
 			Grants []workflow.ActiveGrant `json:"grants"`

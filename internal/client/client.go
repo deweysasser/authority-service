@@ -197,8 +197,13 @@ func (c *Client) All(ctx context.Context, path string, page func(json.RawMessage
 			Next string `json:"next_cursor"`
 		}
 		_ = json.Unmarshal(raw, &next)
-		if next.Next == "" || next.Next == cursor {
+		if next.Next == "" {
 			return nil
+		}
+		if next.Next == cursor {
+			// A server repeating its cursor would loop forever; stopping
+			// quietly would hand back a partial list as if complete.
+			return fmt.Errorf("GET %s: the server repeated cursor %q", path, cursor)
 		}
 		cursor = next.Next
 	}

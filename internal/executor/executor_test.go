@@ -208,3 +208,28 @@ func TestServerRevokeAndLocalLimits(t *testing.T) {
 	_, ok := e.ex.State().Get(g.ID)
 	assert.False(t, ok)
 }
+
+// TestReconcileSpansPages: with the grant list split into pages of 2,
+// reconcile still sees every live grant and removes only the orphan.
+func TestReconcileSpansPages(t *testing.T) {
+	e := newEnv(t, 8*time.Hour)
+	ctx := context.Background()
+	e.ex.o.GrantPage = 2
+	var ids []string
+	for range 5 {
+		id := e.request(t, time.Hour)
+		e.step(t)
+		g, err := e.st.GrantFor(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, workflow.StateActive, g.State)
+		ids = append(ids, g.ID)
+	}
+	got := e.lines(t)
+	require.NoError(t, os.WriteFile(e.keys, []byte(got+"restrict "+pubKey+" approval:orphan-1\n"), 0o600))
+	require.NoError(t, e.ex.Reconcile(ctx))
+	got = e.lines(t)
+	assert.NotContains(t, got, "orphan-1")
+	for _, id := range ids {
+		assert.Contains(t, got, "approval:"+id, "a grant on a later page survives")
+	}
+}

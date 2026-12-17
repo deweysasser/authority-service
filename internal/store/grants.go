@@ -783,7 +783,7 @@ type GrantAlarm struct {
 func (s *Store) GrantAlarms(ctx context.Context) ([]GrantAlarm, error) {
 	rows, err := s.r.QueryContext(ctx, `SELECT g.request_id, r.title, i.name, g.state, g.last_error, g.updated_at
 		FROM grants g JOIN requests r ON r.id = g.request_id JOIN workflow_instances i ON i.id = g.instance_id
-		WHERE g.state IN ('failed', 'revoke_failed') ORDER BY g.state = 'failed', g.updated_at LIMIT 200`)
+		WHERE g.state IN ('failed', 'revoke_failed') ORDER BY g.state = 'failed', g.updated_at`)
 	if err != nil {
 		return nil, err
 	}

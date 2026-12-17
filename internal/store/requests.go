@@ -557,24 +557,41 @@ func (s *Store) VoteHistory(ctx context.Context, actorID, before string, limit i
 	return s.requestsByQuery(ctx, q, args...)
 }
 
-// Visible lists requests the actor can see that are not closed out, for
-// the inbox's Open tab: resolved but revisable, where it holds a seat.
-func (s *Store) OpenForActor(ctx context.Context, actorID string) ([]Request, error) {
-	return s.requestsByQuery(ctx, `
+// OpenForActor lists, newest first, resolved-but-revisable requests where
+// the actor holds a seat or is in a seat's chain (the inbox's Open tab).
+// Pass the last id of a page as before for the next one.
+func (s *Store) OpenForActor(ctx context.Context, actorID, before string, limit int) ([]Request, error) {
+	return s.pagedByActor(ctx, `
 		SELECT DISTINCT r.id FROM requests r JOIN seats st ON st.request_id = r.id
 		WHERE r.state IN ('approved', 'rejected', 'closed') AND (r.state != 'closed' OR r.result_valid_until IS NOT NULL)
-		  AND (st.assignee_id = ?1 OR EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1))
-		ORDER BY r.id DESC LIMIT 200`, actorID)
+		  AND (st.assignee_id = ?1 OR EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1))`, actorID, before, limit)
 }
 
-// DelegatedOut lists pending requests where the actor is in a seat's chain
-// but not its assignee.
-func (s *Store) DelegatedOut(ctx context.Context, actorID string) ([]Request, error) {
-	return s.requestsByQuery(ctx, `
+// DelegatedOut lists, newest first, pending requests where the actor is in
+// a seat's chain but not its assignee. Paged like OpenForActor.
+func (s *Store) DelegatedOut(ctx context.Context, actorID, before string, limit int) ([]Request, error) {
+	return s.pagedByActor(ctx, `
 		SELECT DISTINCT r.id FROM requests r JOIN seats st ON st.request_id = r.id
 		WHERE r.state = 'pending' AND st.assignee_id != ?1
-		  AND EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1)
-		ORDER BY r.id DESC LIMIT 200`, actorID)
+		  AND EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1)`, actorID, before, limit)
+}
+
+// pagedByActor runs q (with ?1 = actorID) newest first, after the cursor.
+func (s *Store) pagedByActor(ctx context.Context, q, actorID, before string, limit int) ([]Request, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 50
+	}
+	args := []any{actorID}
+	if before != "" {
+		q += ` AND r.id < ?2`
+		args = append(args, before)
+	} else {
+		q += ` AND ?2 IS NULL`
+		args = append(args, nil)
+	}
+	q += ` ORDER BY r.id DESC LIMIT ?3`
+	args = append(args, limit)
+	return s.requestsByQuery(ctx, q, args...)
 }
 
 // AutoClose closes resolved requests whose last revision is older than
