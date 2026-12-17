@@ -45,11 +45,17 @@ func name(base string, labels ...string) string {
 
 // Inc increments a counter, with labels as alternating names and values.
 func (m *Metrics) Inc(base string, labels ...string) {
+	if m == nil {
+		return
+	}
 	m.set.GetOrCreateCounter(name(base, labels...)).Inc()
 }
 
 // Observe records a histogram sample.
 func (m *Metrics) Observe(base string, v float64, labels ...string) {
+	if m == nil {
+		return
+	}
 	m.set.GetOrCreateHistogram(name(base, labels...)).Update(v)
 }
 

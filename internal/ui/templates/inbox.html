@@ -1,0 +1,29 @@
+{{define "content"}}
+<h1>Inbox</h1>
+<nav class="tabs" aria-label="Inbox">
+  {{range $t := (list "pending" "delegated" "open" "history")}}
+  <a href="/inbox?tab={{$t}}"{{if eq $t $.Data.Tab}} aria-current="page"{{end}} title="{{(help (print "tab_" $t)).Help}}">{{(help (print "tab_" $t)).Label}}</a>
+  {{end}}
+</nav>
+{{if .Data.List}}
+<div class="scroll">
+<table class="data">
+  <thead><tr><th>Request</th><th>From</th><th>Status</th><th>Filed</th><th>Expires</th></tr></thead>
+  <tbody>
+  {{range .Data.List}}
+  <tr>
+    <td><a href="/r/{{.ID}}">{{.Title}}</a>{{if eq .Priority "high"}} <span class="badge prio-high">high</span>{{end}}</td>
+    <td>{{.Client.Name}}{{with .RequestedBy}} <span class="muted">for {{.Name}}</span>{{end}}</td>
+    <td>{{template "status" .State}}</td>
+    <td>{{ago .CreatedAt}}</td>
+    <td>{{with .ExpiresAt}}<time class="countdown" datetime="{{iso .}}">{{when .}}</time>{{else}}—{{end}}</td>
+  </tr>
+  {{end}}
+  </tbody>
+</table>
+</div>
+{{with .Data.Next}}<p><a href="/inbox?tab=history&amp;before={{.}}">Older</a></p>{{end}}
+{{else}}
+<p class="muted">Nothing here.</p>
+{{end}}
+{{end}}

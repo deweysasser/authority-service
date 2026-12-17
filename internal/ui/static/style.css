@@ -1,0 +1,219 @@
+/* approval-service UI (from whisper-network). Hand-written, no build step. Light and dark follow
+   prefers-color-scheme. No inline styles anywhere: the CSP forbids them. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --fg: #1d2330;
+  --muted: #5d6677;
+  --card: #ffffff;
+  --border: #d9dde5;
+  --accent: #2f5bd3;
+  --accent-fg: #ffffff;
+  --danger: #b4232f;
+  --warn: #9a6200;
+  --ok: #1f7a43;
+  --chip: #eef1f6;
+  --code: #eef1f6;
+  --radius: 8px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b;
+    --fg: #e4e7ee;
+    --muted: #9aa3b5;
+    --card: #1b1f27;
+    --border: #2c3340;
+    --accent: #7c9cff;
+    --accent-fg: #0d1020;
+    --danger: #ff7a85;
+    --warn: #f0b44c;
+    --ok: #5fd08f;
+    --chip: #262c37;
+    --code: #262c37;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.5 var(--font);
+}
+
+a { color: var(--accent); }
+code, .token { font-family: var(--mono); font-size: 0.9em; background: var(--code); padding: 0.05em 0.3em; border-radius: 4px; }
+h1 { font-size: 1.5rem; margin: 0.5rem 0 1rem; }
+h2 { font-size: 1.15rem; margin: 0 0 0.75rem; }
+
+/* Header and navigation */
+.top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.25rem;
+  padding: 0.6rem 1rem; background: var(--card); border-bottom: 1px solid var(--border);
+}
+.brand { font-weight: 700; color: var(--fg); text-decoration: none; }
+.top nav { display: flex; flex-wrap: wrap; gap: 0.25rem 0.9rem; flex: 1; }
+.top nav a { text-decoration: none; color: var(--muted); padding: 0.15rem 0; }
+.top nav a[aria-current="page"] { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.who { display: flex; align-items: center; gap: 0.75rem; }
+
+/* No max-width: the window size is the user's choice, and wide tables use it. */
+main { padding: 1rem; }
+
+/* Cards and layout */
+.card {
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 1rem; margin-bottom: 1rem;
+}
+.narrow { max-width: 26rem; margin: 2rem auto; }
+.row { display: flex; flex-wrap: wrap; align-items: end; gap: 0.5rem 0.75rem; }
+.row.compact { margin-top: 0.4rem; }
+header.row { align-items: center; margin-bottom: 0.5rem; }
+header.row h2 { margin: 0; }
+.stack { display: grid; gap: 0.75rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.75rem; }
+.scroll { overflow-x: auto; }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 0.75rem; margin-bottom: 1rem; }
+.tile { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 0.75rem 1rem; display: grid; }
+.tile .big { font-size: 1.8rem; font-weight: 700; line-height: 1.2; }
+.tile small { color: var(--muted); }
+
+/* Tables */
+table.data { width: 100%; border-collapse: collapse; }
+table.data th, table.data td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+table.data th { font-size: 0.85em; color: var(--muted); font-weight: 600; white-space: nowrap; }
+table.data .n { text-align: right; font-variant-numeric: tabular-nums; }
+table.data td.warn { color: var(--warn); font-weight: 700; }
+table.share meter { width: 8rem; vertical-align: middle; }
+
+/* A horizontally scrolled table keeps its identifying column in view: the
+   first column, or the second on a table marked pin-2 (e.g. after a
+   selection checkbox). Pinned cells need an opaque background and sit above
+   the cells sliding under them; a 1px right edge marks the seam. (A
+   background, not box-shadow, which the workers table uses for row flags.) */
+.scroll > table.data:not(.pin-2) > * > tr > :first-child:not([colspan]),
+.scroll > table.data.pin-2 > * > tr > :nth-child(2):not([colspan]) {
+  position: sticky; left: 0; z-index: 1;
+  background: linear-gradient(to left, var(--border) 1px, var(--card) 1px);
+}
+.scroll > table.data:not(.pin-2) > thead > tr > :first-child,
+.scroll > table.data.pin-2 > thead > tr > :nth-child(2) { z-index: 2; }
+
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; margin: 0.5rem 0; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
+/* Forms */
+label { display: grid; gap: 0.2rem; font-size: 0.9em; color: var(--muted); }
+label.check { display: inline-flex; align-items: center; gap: 0.35rem; margin: 0.15rem 1rem 0.15rem 0; color: var(--fg); }
+input, select, textarea {
+  font: inherit; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 6px; padding: 0.4rem 0.55rem; min-width: 0;
+}
+input:focus, select:focus, button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+fieldset { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; margin: 0; }
+legend { color: var(--muted); font-size: 0.9em; padding: 0 0.25rem; }
+form.inline { display: inline; }
+
+button, .button {
+  font: inherit; cursor: pointer; display: inline-block; text-decoration: none;
+  background: var(--accent); color: var(--accent-fg); border: 1px solid var(--accent);
+  border-radius: 6px; padding: 0.4rem 0.9rem;
+}
+.button.secondary { background: transparent; color: var(--accent); }
+button.danger { background: transparent; color: var(--danger); border-color: var(--danger); }
+button.link { background: none; border: none; padding: 0; color: var(--accent); }
+button.link.danger { color: var(--danger); }
+
+/* Badges and chips */
+.badge { display: inline-block; font-size: 0.8em; padding: 0.05rem 0.5rem; border-radius: 999px; background: var(--chip); }
+.state-pending, .state-provisioning, .state-revoking { color: var(--warn); }
+.state-active, .state-approved, .state-revoked { color: var(--ok); }
+.state-suspended, .state-withdrawn, .state-expired, .state-closed, .state-lapsed { color: var(--muted); }
+.state-rejected, .state-failed, .state-revoke_failed { color: var(--danger); }
+.prio-high { color: var(--danger); font-weight: 600; }
+.prio-low { color: var(--muted); }
+.chip { display: inline-flex; align-items: center; gap: 0.35rem; background: var(--chip); border-radius: 999px; padding: 0.05rem 0.6rem; margin: 0.1rem 0.25rem 0.1rem 0; font-size: 0.9em; }
+
+td.row-actions { white-space: nowrap; }
+td.row-actions > * + * { margin-left: 0.35rem; }
+button.small, .button.small { padding: 0.1rem 0.55rem; font-size: 0.85em; }
+header.row.title h1 { margin: 0; }
+
+/* Messages */
+.muted { color: var(--muted); }
+.small { font-size: 0.85em; }
+.error { color: var(--danger); }
+.notice { color: var(--warn); }
+.notice.error, .invalid-reason, tr.invalid code { color: var(--danger); }
+tr.invalid td:first-child { box-shadow: inset 4px 0 0 var(--danger); }
+.wrap { overflow-wrap: anywhere; white-space: pre-wrap; }
+.secret { border-color: var(--warn); }
+.token { display: block; padding: 0.6rem; overflow-wrap: anywhere; user-select: all; }
+#flash:empty { display: none; }
+#flash { margin-bottom: 1rem; }
+
+@media (max-width: 40rem) {
+  main { padding: 0.75rem; }
+  dl.facts { grid-template-columns: 1fr; }
+  dl.facts dt { margin-top: 0.35rem; }
+  .who { width: 100%; justify-content: space-between; }
+}
+
+/* Column, field and tile help (DESIGN.md §6.3): the ⓘ button in a header,
+   <dt> or tile caption toggles a popover with its help text (ui.js). */
+table.data thead th, dl dt, .tile-label { position: relative; }
+button.colhelp {
+  background: none; border: none; color: var(--muted); padding: 0 0.15rem; margin-left: 0.15rem;
+  font-size: 0.9em; line-height: 1; cursor: help;
+}
+button.colhelp[aria-expanded="true"] { color: var(--accent); }
+.colhelp-text {
+  position: absolute; z-index: 10; top: 100%; left: 0; min-width: 12rem; max-width: 22rem;
+  background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 0.4rem 0.55rem; font-weight: 400; white-space: normal; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+}
+table.data th.n .colhelp-text { left: auto; right: 0; }
+
+/* Pending detail (DESIGN.md §6.3). */
+ul.reasons { margin: 0; padding-left: 1.1rem; }
+.warn { color: var(--warn); }
+p.warn { font-weight: 600; }
+.ref .muted { font-size: 0.9em; }
+
+/* The approval page (spec §8). */
+.req-head { display: grid; gap: 0.35rem; }
+.code-big { font-family: var(--mono); font-size: 2rem; font-weight: 700; letter-spacing: 0.08em; }
+.asker { font-weight: 600; }
+.why { border-left: 4px solid var(--border); padding: 0.25rem 0.9rem; }
+.why .label { font-size: 0.8em; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.why .url { color: var(--muted); font-size: 0.85em; overflow-wrap: anywhere; }
+.why pre { overflow-x: auto; background: var(--code); padding: 0.5rem; border-radius: 6px; }
+.field { margin-bottom: 0.75rem; }
+.field .requested { color: var(--muted); font-size: 0.85em; }
+.narrowed { color: var(--warn); font-weight: 600; }
+.over { color: var(--muted); text-decoration: line-through; }
+.decision { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.75rem; align-items: center; }
+button.approve { background: var(--ok); border-color: var(--ok); color: #fff; }
+button.reject { background: var(--danger); border-color: var(--danger); color: #fff; }
+.banner { border-radius: var(--radius); padding: 0.75rem 1rem; margin-bottom: 1rem; border: 1px solid var(--border); }
+.banner.approved { border-color: var(--ok); }
+.banner.rejected { border-color: var(--danger); }
+.banner.lapsed, .banner.closed, .banner.withdrawn, .banner.expired { border-color: var(--muted); }
+.banner .status { font-size: 1.2rem; font-weight: 700; text-transform: capitalize; }
+ol.seats { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.5rem; }
+ol.seats li { border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; }
+ol.seats li.mine { border-color: var(--accent); }
+.chain { color: var(--muted); font-size: 0.9em; }
+ol.timeline { padding-left: 1.2rem; }
+ol.timeline li { margin-bottom: 0.3rem; }
+nav.tabs { display: flex; gap: 1rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }
+nav.tabs a { text-decoration: none; color: var(--muted); padding: 0.3rem 0; }
+nav.tabs a[aria-current="page"] { color: var(--fg); border-bottom: 2px solid var(--accent); }
+.warnbox { border: 1px solid var(--warn); border-radius: 6px; padding: 0.5rem 0.75rem; }

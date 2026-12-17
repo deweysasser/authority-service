@@ -1,0 +1,45 @@
+{{define "layout" -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyEnabled":false,"selfRequestsOnly":true}'>
+<title>{{.Title}} · approval</title>
+<link rel="stylesheet" href="{{.CSS}}">
+<script src="{{.HTMX}}" defer></script>
+<script src="{{.JS}}" defer></script>
+</head>
+<body{{if .CSRF}} hx-headers='{"X-CSRF-Token":"{{.CSRF}}"}'{{end}}>
+<header class="top">
+  <a class="brand" href="/inbox">approval</a>
+  {{- if .User}}
+  <nav aria-label="Main">
+    <a href="/inbox"{{if or (eq .Active "inbox") (eq .Active "request")}} aria-current="page"{{end}}>Inbox</a>
+  </nav>
+  <div class="who">
+    <span>{{.User}}</span>
+    <form method="post" action="/auth/logout" class="inline">
+      {{template "csrf" .CSRF}}
+      <button type="submit" class="link">Sign out</button>
+    </form>
+  </div>
+  {{- end}}
+</header>
+<main>
+{{template "content" .}}
+</main>
+</body>
+</html>
+{{- end}}
+
+{{define "csrf"}}<input type="hidden" name="csrf" value="{{.}}">{{end}}
+
+{{/* help is the ⓘ button and its popover; the argument is (help "key"). */}}
+{{define "help"}}<button type="button" class="colhelp" aria-label="About {{.Label}}" aria-describedby="{{.ID}}" aria-controls="{{.ID}}" aria-expanded="false">ⓘ</button><span class="colhelp-text" id="{{.ID}}" role="tooltip" hidden>{{.Help}}</span>{{end}}
+{{define "dt"}}<dt title="{{.Help}}">{{.Label}}{{template "help" .}}</dt>{{end}}
+
+{{define "ref"}}{{if .}}{{.Name}}{{if eq .Kind "agent"}} <span class="badge">agent</span>{{end}}{{else}}—{{end}}{{end}}
+{{define "status"}}<span class="badge state-{{.}}">{{.}}</span>{{end}}
+{{define "time"}}<time class="local" datetime="{{iso .}}">{{when .}}</time>{{end}}

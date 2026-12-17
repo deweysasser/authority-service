@@ -1,0 +1,20 @@
+{{define "content"}}
+<div class="card narrow">
+  <h1>Sign in the CLI</h1>
+  {{with .Data.Code}}
+  <p>Paste this code into the terminal where you ran <code>approval login</code>:</p>
+  <code class="token">{{.}}</code>
+  <p><button type="button" class="copy button secondary" data-copy="{{.}}">Copy</button></p>
+  <p class="warnbox small">Never give this code to anyone else: it signs in as you. It works once, for two minutes.</p>
+  {{else}}
+  <p>A terminal on {{if .Data.Port}}this computer{{else}}your machine{{end}} asked to sign in to the approval CLI as <strong>{{.User}}</strong>. The CLI will be able to see and vote on your requests for 30 days.</p>
+  <p class="warnbox small">Only continue if you just ran <code>approval login</code> yourself.</p>
+  <form method="post" action="/auth/cli">
+    {{template "csrf" .CSRF}}
+    <input type="hidden" name="challenge" value="{{.Data.Challenge}}">
+    {{if .Data.Port}}<input type="hidden" name="port" value="{{.Data.Port}}">{{end}}
+    <div class="actions"><button type="submit">Sign in the CLI</button><a class="button secondary" href="/inbox">Cancel</a></div>
+  </form>
+  {{end}}
+</div>
+{{end}}

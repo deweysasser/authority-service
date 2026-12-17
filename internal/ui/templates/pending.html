@@ -1,0 +1,8 @@
+{{define "content"}}
+<div class="card narrow">
+  <h1>Waiting for approval</h1>
+  <p>You're signed in as <strong>{{.User}}</strong>, but an administrator hasn't approved your account yet.</p>
+  <p class="muted">Nothing here is visible until then. Ask an administrator to run <code>approval admin set-actor approve {{.User}}</code>.</p>
+  <form method="post" action="/auth/logout">{{template "csrf" .CSRF}}<button type="submit" class="button secondary">Sign out</button></form>
+</div>
+{{end}}
