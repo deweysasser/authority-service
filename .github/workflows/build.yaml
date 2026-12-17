@@ -31,6 +31,9 @@ jobs:
   docker-build:
     runs-on: ubuntu-latest
     name: Build the docker image
+    permissions:
+      contents: read
+      packages: write
     env:
       TAG: ${{ github.ref_name }}
     steps:

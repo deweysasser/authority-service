@@ -33,9 +33,14 @@ type credential struct {
 }
 
 func credentialsPath() (string, error) {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
+	// XDG_CONFIG_HOME wins on every platform (os.UserConfigDir honours it
+	// only on Unix-likes other than macOS).
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(dir) {
+		var err error
+		if dir, err = os.UserConfigDir(); err != nil {
+			return "", err
+		}
 	}
 	return filepath.Join(dir, "approval", "credentials.json"), nil
 }

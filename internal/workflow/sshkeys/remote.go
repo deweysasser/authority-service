@@ -51,7 +51,8 @@ safe_for_root() {
 # safe_tree: d and every directory above it are root's alone, so no one
 # else can have swapped any part of the path.
 safe_tree() {
-  t=$1
+  # Walk the physical path (macOS: /var -> /private/var).
+  t=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
   while :; do
     safe_for_root "$t" || return 1
     [ "$t" = / ] && return 0
@@ -139,7 +140,7 @@ FILENAME == idf { ids["approval:" $0] = 1; next }
 }' "$work/ids" "$src"
 if [ ! -s "$work/removed" ] && [ ! -s "$work/new" ]; then exit 0; fi
 cat "$work/new" >> "$tmp"
-chmod 600 -- "$tmp"
+chmod 600 "$tmp" # ./name: no leading dash (BSD chmod takes no --)
 if [ "$(id -u)" = 0 ]; then
   if [ -e "$path" ]; then
     own=$(stat -c %u:%g -- "$path" 2>/dev/null || stat -f %u:%g -- "$path" 2>/dev/null || true)
