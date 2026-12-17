@@ -408,6 +408,9 @@ func (s *Server) SlowTick(ctx context.Context) {
 	} else if n > 0 {
 		s.cfg.Logger.Info().Int("closed", n).Msg("auto-closed resolved requests")
 	}
+	if err := s.st.PurgeAuth(ctx); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("purge sessions")
+	}
 	if n, err := s.st.PruneActors(ctx, s.cfg.PendingActorTTL); err != nil {
 		s.cfg.Logger.Error().Err(err).Msg("prune actors")
 	} else if n > 0 {

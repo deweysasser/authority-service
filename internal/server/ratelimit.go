@@ -19,6 +19,7 @@ type bucket struct {
 	last   time.Time
 }
 
+// maxBuckets bounds memory (one more for the overflow bucket).
 const maxBuckets = 10000
 
 func (l *limiter) refilled(b *bucket, now time.Time) float64 {
@@ -37,10 +38,19 @@ func (l *limiter) allow(key string) bool {
 	b, ok := l.buckets[key]
 	if !ok {
 		if len(l.buckets) >= maxBuckets {
-			l.evict(now)
+			l.prune(now)
 		}
-		b = &bucket{tokens: l.burst, last: now}
-		l.buckets[key] = b
+		if len(l.buckets) >= maxBuckets {
+			// Full of drained buckets: new keys share one overflow bucket.
+			// Nobody's drained bucket is forgotten, and newcomers are
+			// limited together rather than locked out.
+			key = overflowKey
+			b = l.buckets[key]
+		}
+		if b == nil {
+			b = &bucket{tokens: l.burst, last: now}
+			l.buckets[key] = b
+		}
 	}
 	b.tokens = l.refilled(b, now)
 	b.last = now
@@ -51,23 +61,28 @@ func (l *limiter) allow(key string) bool {
 	return true
 }
 
-// evict makes room: buckets that have refilled go first (they would start
-// full anyway), then the least recently used one. Keys are grouped (IPv6
-// by /64) before they get here, so recycling a bucket takes more than
-// maxBuckets distinct networks, and nobody is locked out.
-func (l *limiter) evict(now time.Time) {
-	var oldest string
-	var oldestAt time.Time
+// overflowKey is the shared bucket of keys that arrive while the limiter
+// is full. It can't collide with a real key (addresses and ids).
+const overflowKey = "\x00overflow"
+
+// prune drops buckets that have refilled: they would start full anyway, so
+// forgetting them grants nothing.
+func (l *limiter) prune(now time.Time) {
 	for k, v := range l.buckets {
-		if l.refilled(v, now) >= l.burst {
+		if k != overflowKey && l.refilled(v, now) >= l.burst {
 			delete(l.buckets, k)
-			continue
 		}
-		if oldest == "" || v.last.Before(oldestAt) {
-			oldest, oldestAt = k, v.last
-		}
-	}
-	if len(l.buckets) >= maxBuckets && oldest != "" {
-		delete(l.buckets, oldest)
 	}
 }
+
+// Limiter is a keyed token bucket for other packages (the UI's sign-in
+// endpoints).
+type Limiter struct{ l *limiter }
+
+// NewLimiter allows burst events per key, refilling one per interval.
+func NewLimiter(interval time.Duration, burst int) *Limiter {
+	return &Limiter{newLimiter(interval, burst, time.Now)}
+}
+
+// Allow takes a token for key.
+func (l *Limiter) Allow(key string) bool { return l.l.allow(key) }

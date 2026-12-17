@@ -21,11 +21,14 @@ func TestLimiter(t *testing.T) {
 		now = now.Add(time.Microsecond)
 		l.allow(fmt.Sprint(i))
 	}
-	assert.LessOrEqual(t, len(l.buckets), maxBuckets, "memory bounded")
-	assert.True(t, l.allow("new"), "a new key is still tracked when full")
-	last := fmt.Sprint(maxBuckets + 9)
-	assert.True(t, l.allow(last), "second token of a recent key")
-	assert.False(t, l.allow(last), "recent buckets keep their state")
+	assert.LessOrEqual(t, len(l.buckets), maxBuckets+1, "memory bounded")
+	last := fmt.Sprint(maxBuckets - 2)
+	assert.True(t, l.allow(last), "second token of a tracked key")
+	assert.False(t, l.allow(last), "tracked drained buckets keep their state")
+	// The 10 keys past the cap shared the overflow bucket (burst 2): drained.
+	assert.False(t, l.allow("newcomer"), "overflow keys are limited together")
+	now = now.Add(time.Minute)
+	assert.True(t, l.allow("newcomer"), "refilled buckets make room again")
 }
 
 func TestClientIPUsesProxyAppendedEntry(t *testing.T) {
