@@ -66,3 +66,15 @@ func cut(hostport string) (string, string, bool) {
 	}
 	return hostport, "", false
 }
+
+// TestMetadataNeverAllowed: no Allow entry opens cloud metadata addresses,
+// even one as broad as --allow-private-callbacks' fc00::/7.
+func TestMetadataNeverAllowed(t *testing.T) {
+	c := Config{Allow: []netip.Prefix{netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("10.0.0.0/8")}}
+	for _, a := range []string{"fd00:ec2::254", "fd20:ce::254", "169.254.169.254", "100.100.100.200", "::ffff:169.254.169.254"} {
+		assert.False(t, c.allowed(netip.MustParseAddr(a)), a)
+	}
+	assert.True(t, c.allowed(netip.MustParseAddr("fd12::1")), "other private addresses the operator allowed")
+	assert.True(t, c.allowed(netip.MustParseAddr("10.1.2.3")))
+}

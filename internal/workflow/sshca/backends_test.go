@@ -179,6 +179,7 @@ vault:
 principals:
   app: ["{user}"]
   root: [root, "{user}"]
+user_pattern: "[a-z][a-z0-9_-]*"
 `, srv.URL, tok, root)
 	cfg += strings.ReplaceAll(strings.ReplaceAll(extra, "$DIR", dir), "$CAPUB", writeCAPub(t, dir, fca.signer.PublicKey()))
 	f := &fixture{clk: clk, cfg: cfg, state: filepath.Join(dir, "state"), dir: dir}
@@ -407,7 +408,7 @@ step_ca:
 	if password != "" {
 		cfg += fmt.Sprintf("  provisioner_password_file: %q\n", writeSecret(t, dir, "pw", password+"\n"))
 	}
-	cfg += "principals:\n  app: [\"{user}\"]\n  root: [root, \"{user}\"]\n"
+	cfg += "principals:\n  app: [\"{user}\"]\n  root: [root, \"{user}\"]\nuser_pattern: \"[a-z][a-z0-9_-]*\"\n"
 	cfg += strings.ReplaceAll(extra, "$CAPUB", writeCAPub(t, dir, fca.signer.PublicKey()))
 	f := &fixture{clk: clk, cfg: cfg, state: filepath.Join(dir, "state"), dir: dir}
 	f.reopen(t)

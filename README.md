@@ -186,6 +186,7 @@ instances:
     config:
       ca_key: /etc/approval/ca            # 0400, executor user
       principals: {app: ["{user}"], deploy: [deploy]}
+      user_pattern: "u-[a-z]+"          # required with {user}
       krl: {path: /var/lib/approval-executor/prod.krl, publish: [rsync, "{krl}", "bastion:/etc/ssh/revoked_keys"]}
   db-keys:
     type: ssh-authorized-keys
@@ -195,9 +196,10 @@ instances:
       accounts: [app, deploy]
 ```
 
-`ssh-ca` `{user}` principals are the requester's name; set `user_pattern`
-(e.g. `"u-[a-z]+"`) so only names of that shape can become principals, and
-`reserved` for local accounts beyond the built-in system list.
+`ssh-ca` `{user}` principals are the requester's name, so `{user}` requires
+`user_pattern` (e.g. `"u-[a-z]+"`): only names of that shape, which no system or
+service account has, can become principals. `reserved` lists further names
+`{user}` may never be.
 
 `ssh-authorized-keys` running as root edits a key file in a directory the
 account controls *as that account* (`runuser`, `setpriv` or `su`), so nothing

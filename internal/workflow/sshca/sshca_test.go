@@ -68,6 +68,9 @@ func newFixture(t *testing.T, extra string) *fixture {
 	dir := t.TempDir()
 	key := writeCA(t, dir)
 	cfg := fmt.Sprintf("ca_key: %q\nprincipals:\n  app: [\"{user}\"]\n  deploy: [deploy]\n  root: [root, \"{user}\"]\n", key)
+	if !strings.Contains(extra, "user_pattern:") {
+		cfg += "user_pattern: \"[a-z][a-z0-9_-]*\"\n"
+	}
 	cfg += strings.ReplaceAll(extra, "$DIR", dir)
 	f := &fixture{clk: &clock{t0}, cfg: cfg, state: filepath.Join(dir, "state"), dir: dir}
 	f.reopen(t)
@@ -240,14 +243,15 @@ func TestConfigValidation(t *testing.T) {
 	junk := filepath.Join(dir, "junk")
 	require.NoError(t, os.WriteFile(junk, []byte("nope"), 0o600))
 	cases := map[string]string{
-		"no key":           "principals: {app: [x]}\n",
-		"missing key":      fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", filepath.Join(dir, "none")),
-		"junk key":         fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", junk),
-		"no principals":    fmt.Sprintf("ca_key: %q\n", key),
-		"bad principal":    fmt.Sprintf("ca_key: %q\nprincipals: {app: [\"a,b\"]}\n", key),
-		"bad source":       fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nsource_address: nope\n", key),
-		"krl no path":      fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nkrl: {publish: [x]}\n", key),
-		"bad user_pattern": fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nuser_pattern: \"[\"\n", key),
+		"no key":                      "principals: {app: [x]}\n",
+		"missing key":                 fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", filepath.Join(dir, "none")),
+		"junk key":                    fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", junk),
+		"no principals":               fmt.Sprintf("ca_key: %q\n", key),
+		"bad principal":               fmt.Sprintf("ca_key: %q\nprincipals: {app: [\"a,b\"]}\n", key),
+		"bad source":                  fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nsource_address: nope\n", key),
+		"krl no path":                 fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nkrl: {publish: [x]}\n", key),
+		"bad user_pattern":            fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nuser_pattern: \"[\"\n", key),
+		"{user} without user_pattern": fmt.Sprintf("ca_key: %q\nprincipals: {app: [\"{user}\"]}\n", key),
 	}
 	if runtime.GOOS != "windows" {
 		cases["group readable"] = fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", loose)

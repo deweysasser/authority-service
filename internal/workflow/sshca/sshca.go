@@ -60,7 +60,7 @@ type Config struct {
 	Vault         *VaultConfig        `yaml:"vault"`          // backend: vault
 	StepCA        *StepCAConfig       `yaml:"step_ca"`        // backend: step-ca
 	Principals    map[string][]string `yaml:"principals"`     // account level -> principals; "{user}" = requester name
-	UserPattern   string              `yaml:"user_pattern"`   // {user} must match this (anchored); recommended, e.g. "u-[a-z]+"
+	UserPattern   string              `yaml:"user_pattern"`   // {user} must match this (anchored); required with {user}, e.g. "u-[a-z]+"
 	Reserved      []string            `yaml:"reserved"`       // more names {user} may never be, beyond the built-in system accounts
 	ForceCommand  string              `yaml:"force_command"`  // optional force-command critical option
 	SourceAddress string              `yaml:"source_address"` // optional source-address critical option (CIDR list)
@@ -153,6 +153,11 @@ func (c *CA) validate() error {
 		for _, p := range ps {
 			if p != "{user}" && !principalRE.MatchString(p) {
 				return fmt.Errorf("principals: %s: bad principal %q", acct, p)
+			}
+			if p == "{user}" && cfg.UserPattern == "" {
+				// A requester name becomes a login principal: only names of
+				// a shape no system or service account has.
+				return fmt.Errorf("principals: %s: {user} needs user_pattern (e.g. \"u-[a-z]+\")", acct)
 			}
 		}
 	}

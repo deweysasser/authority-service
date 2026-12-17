@@ -80,7 +80,7 @@ type ServerCmd struct {
 	SignalRPC             string   `name:"signal-rpc" env:"APPROVAL_SIGNAL_RPC" help:"signal-cli JSON-RPC HTTP endpoint (e.g. http://signal-cli:8080/api/v1/rpc)"`
 	SignalAccount         string   `name:"signal-account" env:"APPROVAL_SIGNAL_ACCOUNT" help:"signal-cli account number to send from"`
 	EgressAllowCIDR       []string `name:"egress-allow-cidr" env:"APPROVAL_EGRESS_ALLOW_CIDR" help:"Non-public ranges callbacks and webhooks may reach (internal receivers)"`
-	AllowPrivateCallbacks bool     `env:"APPROVAL_ALLOW_PRIVATE_CALLBACKS" help:"Let callbacks and webhooks reach private ranges (10/8, 172.16/12, 192.168/16, fc00::/7); loopback, link-local and metadata stay blocked"`
+	AllowPrivateCallbacks bool     `env:"APPROVAL_ALLOW_PRIVATE_CALLBACKS" help:"Let callbacks and webhooks reach private ranges (10/8, 172.16/12, 192.168/16, fc00::/7); loopback, link-local and cloud metadata (IPv4 and IPv6) stay blocked"`
 
 	ready func(addr string) // test hook: called with the bound address
 }

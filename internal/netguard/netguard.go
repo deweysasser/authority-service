@@ -68,8 +68,23 @@ func Public(addr netip.Addr) bool {
 	return true
 }
 
+// neverAllowed are cloud metadata and link-local addresses no Allow entry
+// opens: they hand out instance credentials.
+var neverAllowed = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),     // link-local, IMDS (AWS, GCP, Azure, ...)
+	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDS over IPv6
+	netip.MustParsePrefix("fd20:ce::254/128"),   // GCP metadata over IPv6
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
+}
+
 func (c Config) allowed(addr netip.Addr) bool {
 	addr = addr.Unmap()
+	for _, p := range neverAllowed {
+		if p.Contains(addr) {
+			return false
+		}
+	}
 	for _, p := range c.Allow {
 		if p.Contains(addr) {
 			return true
