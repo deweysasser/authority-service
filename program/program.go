@@ -42,6 +42,13 @@ type Options struct {
 	Standing    StandingCmd    `cmd:"" help:"Manage standing requests"`
 	Channels    ChannelsCmd    `cmd:"" help:"Manage my notification channels"`
 	Callbacks   CallbacksCmd   `cmd:"" help:"Show or set a client's callback allowlist (client owner)"`
+
+	Request    RequestCmd    `cmd:"" help:"Request access for myself on a workflow-backed standing request"`
+	Done       DoneCmd       `cmd:"" help:"Relinquish my access now"`
+	RetryGrant RetryGrantCmd `cmd:"" name:"retry-grant" help:"Retry a failed grant"`
+	Executor   ExecutorCmd   `cmd:"" help:"Run, register or test an executor"`
+	Executors  ExecutorsCmd  `cmd:"" help:"List and approve executors (admin)"`
+	Workflows  WorkflowsCmd  `cmd:"" help:"List or define workflow instances"`
 }
 
 // Parse calls the CLI parsing routines
