@@ -262,3 +262,16 @@ func TestCallbackMatches(t *testing.T) {
 		assert.Equal(t, want, CallbackMatches(allow, u), u)
 	}
 }
+
+func TestChannelAddressIsImmutable(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	c, _, err := f.s.CreateChannel(ctx, f.alice.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234567"})
+	require.NoError(t, err)
+	_, err = f.s.UpdateChannel(ctx, f.alice.ID, c.ID, ChannelInput{Address: "+15559999999"})
+	assert.ErrorIs(t, err, ErrInvalid)
+	_, err = f.s.UpdateChannel(ctx, f.alice.ID, c.ID, ChannelInput{Kind: ChanWebhook})
+	assert.ErrorIs(t, err, ErrInvalid)
+	_, err = f.s.UpdateChannel(ctx, f.alice.ID, c.ID, ChannelInput{Kind: c.Kind, Address: c.Address, MinPriority: "high"})
+	require.NoError(t, err, "echoing the current values is fine")
+}

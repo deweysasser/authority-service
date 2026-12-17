@@ -345,6 +345,11 @@ func (s *Store) UpdateChannel(ctx context.Context, actorID, id string, in Channe
 		if err != nil {
 			return err
 		}
+		if (in.Kind != "" && in.Kind != c.Kind) || (in.Address != "" && in.Address != c.Address) {
+			// A new address needs verifying (and, for webhooks, the SSRF
+			// guard): add a channel instead.
+			return invalid("a channel's kind and address can't change; add a new channel")
+		}
 		if in.MinPriority != "" {
 			if in.MinPriority != "low" && in.MinPriority != "normal" && in.MinPriority != "high" {
 				return invalid("min_priority must be low, normal or high")

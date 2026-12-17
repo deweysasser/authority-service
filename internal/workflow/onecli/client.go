@@ -133,6 +133,13 @@ func (c *client) do(ctx context.Context, method string, path []string, query url
 	if err != nil {
 		return 0, err
 	}
+	for _, seg := range path {
+		// Ids are validated at their sources; refuse anything that could
+		// change the path anyway.
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "/\\%?#") {
+			return 0, workflow.Permanentf("onecli: bad path segment %q", seg)
+		}
+	}
 	u := c.base.JoinPath(path...)
 	u.RawQuery = query.Encode()
 	p := "/" + strings.Join(path, "/")
