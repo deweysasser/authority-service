@@ -462,13 +462,15 @@ func TestRemoteAsRootDropsToAccount(t *testing.T) {
 // TestRemoteAsRootRechecksPinnedDir: when root stays root because the key
 // directory looked root's alone, the directory it actually entered is
 // checked again; one swapped in between is refused. A fake stat reports
-// the path as root's and the entered directory (".") as the account's.
+// the path (and every directory above it) as root's and the entered
+// directory (".") as the account's.
 func TestRemoteAsRootRechecksPinnedDir(t *testing.T) {
 	bin := t.TempDir()
 	fake := map[string]string{
 		"id":      "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ]; then echo 0; else echo 4242; fi\n",
 		"stat":    "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = . ]; then echo 4242; else echo 0; fi\n",
 		"runuser": "#!/bin/sh\necho \"runuser must not run\" >&2\nexit 9\n",
+		"find":    "#!/bin/sh\nexit 0\n", // nothing group- or world-writable
 	}
 	for name, script := range fake {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))

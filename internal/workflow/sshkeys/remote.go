@@ -48,6 +48,16 @@ safe_for_root() {
   [ -d "$1" ] && [ ! -L "$1" ] && [ "$(uidof "$1")" = 0 ] &&
     [ -z "$(find "$1" -maxdepth 0 \( -perm -0002 -o -perm -0020 \) -print)" ]
 }
+# safe_tree: d and every directory above it are root's alone, so no one
+# else can have swapped any part of the path.
+safe_tree() {
+  t=$1
+  while :; do
+    safe_for_root "$t" || return 1
+    [ "$t" = / ] && return 0
+    t=$(dirname -- "$t")
+  done
+}
 # As root for another account, a key file in a directory that account
 # controls is edited as the account: no symlink it plants can then reach
 # anything it couldn't already. Root edits in place only inside a
@@ -55,7 +65,7 @@ safe_for_root() {
 if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && [ -z "${AP_ASUSER:-}" ]; then
   d=$dir
   if [ ! -e "$d" ]; then d=$(dirname -- "$d"); fi
-  if ! safe_for_root "$d"; then
+  if ! safe_tree "$d"; then
     export AP_ASUSER=1 AP_MODE="$mode" AP_PATH="$path" AP_OWNER="$owner" AP_N="$n" AP_SCRIPT="$0"
     cd /
     if command -v runuser >/dev/null 2>&1; then
@@ -96,10 +106,10 @@ else
   if [ -L "$dir" ]; then echo "refusing to follow a symlink: $dir" >&2; exit 4; fi
   cd -P -- "$dir"
 fi
-# The working directory is now pinned: check it, not the path, which
-# could have been swapped since. Root carries on only in a directory no
-# one else can write.
-if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && ! safe_for_root .; then
+# The working directory is now pinned: check where it really is, not the
+# path, which could have been swapped since. Root carries on only where
+# neither the directory nor any above it is writable by anyone else.
+if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && ! { safe_for_root . && safe_tree "$(pwd -P)"; }; then
   echo "refusing: $dir is not root's alone (changed underfoot?)" >&2; exit 4
 fi
 for f in "$base" "$base.lock"; do
