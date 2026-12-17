@@ -49,6 +49,8 @@ type Options struct {
 	Executor   ExecutorCmd   `cmd:"" help:"Run, register or test an executor"`
 	Executors  ExecutorsCmd  `cmd:"" help:"List and approve executors (admin)"`
 	Workflows  WorkflowsCmd  `cmd:"" help:"List or define workflow instances"`
+
+	AuthorizedKeys AuthorizedKeysCmd `cmd:"" name:"authorized-keys" help:"sshd AuthorizedKeysCommand helper for ssh-authorized-keys in command mode"`
 }
 
 // Parse calls the CLI parsing routines

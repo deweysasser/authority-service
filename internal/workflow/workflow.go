@@ -123,6 +123,12 @@ type Type interface {
 	Reconcile(ctx context.Context, active map[string]bool) ([]string, error)
 }
 
+// Server is implemented by types that serve something while the executor
+// runs (sshkeys in command mode). Serve returns when ctx ends.
+type Server interface {
+	Serve(ctx context.Context) error
+}
+
 // Env is what a type gets at construction.
 type Env struct {
 	Instance string

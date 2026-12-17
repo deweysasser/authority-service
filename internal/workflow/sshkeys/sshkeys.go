@@ -53,6 +53,10 @@ type Config struct {
 	NativeExpiry   *bool                 `yaml:"native_expiry"`   // default true
 	From           string                `yaml:"from"`            // optional CIDR list for from="..."
 	Timeout        string                `yaml:"timeout"`         // per remote edit; default 60s
+	// Mode is "file" (default: edit authorized_keys) or "command" (serve
+	// keys to the hosts' AuthorizedKeysCommand helper; see command.go).
+	Mode    string         `yaml:"mode"`
+	Command *CommandConfig `yaml:"command"`
 }
 
 // Installed is the non-secret record of a grant.
@@ -80,6 +84,7 @@ type Keys struct {
 	timeout  time.Duration
 	now      func() time.Time
 	hosts    []string // sorted names
+	stateDir string
 	mu       sync.Mutex
 }
 
@@ -91,7 +96,7 @@ func New(env workflow.Env) (*Keys, error) {
 			return nil, fmt.Errorf("%s: config: %w", TypeName, err)
 		}
 	}
-	k := &Keys{instance: env.Instance, cfg: cfg, native: true, timeout: DefaultTimeout, now: env.Now}
+	k := &Keys{instance: env.Instance, cfg: cfg, native: true, timeout: DefaultTimeout, now: env.Now, stateDir: env.StateDir}
 	if k.now == nil {
 		k.now = time.Now
 	}
@@ -106,7 +111,24 @@ func (k *Keys) validate() error {
 	if len(c.Hosts) == 0 {
 		return errors.New("no hosts configured")
 	}
+	switch c.Mode {
+	case "", ModeFile:
+		c.Mode = ModeFile
+	case ModeCommand:
+		if err := k.validateCommand(); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("mode %q: want file or command", c.Mode)
+	}
 	for name, h := range c.Hosts {
+		if c.Mode == ModeCommand {
+			if name == "" || strings.ContainsAny(name, " \t\r\n") {
+				return fmt.Errorf("bad host name %q", name)
+			}
+			k.hosts = append(k.hosts, name)
+			continue
+		}
 		if name == "" || strings.ContainsAny(name, " \t\r\n") {
 			return fmt.Errorf("bad host name %q", name)
 		}
@@ -332,6 +354,12 @@ func (k *Keys) Grant(ctx context.Context, t workflow.Task) (workflow.Outcome, er
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.cfg.Mode == ModeCommand {
+		if err := k.commandPut(t.GrantID, p, *t.ValidUntil); err != nil {
+			return workflow.Outcome{}, err
+		}
+		return workflow.Outcome{Installed: p.installed(), Details: p.details()}, nil
+	}
 	if err := k.install(ctx, t.GrantID, p); err != nil {
 		return workflow.Outcome{}, err
 	}
@@ -348,6 +376,12 @@ func (k *Keys) Update(ctx context.Context, t workflow.Task) (workflow.Outcome, e
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.cfg.Mode == ModeCommand {
+		if err := k.commandPut(t.GrantID, p, *t.ValidUntil); err != nil {
+			return workflow.Outcome{}, err
+		}
+		return workflow.Outcome{Installed: p.installed(), Details: p.details()}, nil
+	}
 	if err := k.install(ctx, t.GrantID, p); err != nil {
 		return workflow.Outcome{}, err
 	}
@@ -413,6 +447,10 @@ func (k *Keys) Revoke(ctx context.Context, t workflow.Task) error {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.cfg.Mode == ModeCommand {
+		_, err := k.commandDrop(func(id string) bool { return id == t.GrantID })
+		return err
+	}
 	var errs []error
 	for _, ha := range k.previous(t.Installed) {
 		if _, err := k.remove(ctx, ha[0], ha[1], t.GrantID); err != nil {
@@ -436,6 +474,9 @@ func (k *Keys) Reconcile(ctx context.Context, active map[string]bool) ([]string,
 	slices.Sort(keep)
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.cfg.Mode == ModeCommand {
+		return k.commandDrop(func(id string) bool { return !active[id] })
+	}
 	removed := map[string]bool{}
 	var errs []error
 	for _, h := range k.hosts {

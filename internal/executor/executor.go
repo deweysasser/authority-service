@@ -111,6 +111,17 @@ func (e *Executor) Run(ctx context.Context) error {
 	wg.Add(2)
 	go func() { defer wg.Done(); e.deadlineLoop(ctx) }()
 	go func() { defer wg.Done(); e.reconcileLoop(ctx) }()
+	for name, typ := range e.o.Types {
+		if srv, ok := typ.(workflow.Server); ok {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := srv.Serve(ctx); err != nil && ctx.Err() == nil {
+					e.o.Log.Error().Err(err).Str("instance", name).Msg("instance server stopped")
+				}
+			}()
+		}
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
 		_, err := e.Step(ctx, e.o.Wait)
