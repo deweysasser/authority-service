@@ -414,3 +414,21 @@ func TestConfigValidation(t *testing.T) {
 	_, err := workflow.New(TypeName, workflow.Env{StateDir: t.TempDir(), Decode: func(v any) error { return yaml.Unmarshal([]byte(ok), v) }})
 	assert.NoError(t, err)
 }
+
+// TestErrorBodyNeverHoldsToken: a server reflecting the token across the
+// truncation point leaves no part of it in the error.
+func TestErrorBodyNeverHoldsToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(strings.Repeat("x", maxErrBody-10) + strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")))
+	}))
+	defer srv.Close()
+	tok := filepath.Join(t.TempDir(), "tok")
+	require.NoError(t, os.WriteFile(tok, []byte(testToken), 0o600))
+	c, err := newClient(srv.URL, tok, "", true, 5*time.Second)
+	require.NoError(t, err)
+	_, err = c.do(context.Background(), http.MethodGet, []string{"v2", "agent-sessions"}, nil, nil)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), testToken[:10])
+	assert.Contains(t, err.Error(), "[redacted]")
+}

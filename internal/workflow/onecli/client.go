@@ -153,12 +153,13 @@ func (c *client) do(ctx context.Context, method string, path []string, query url
 		return resp.StatusCode, fmt.Errorf("onecli %s %s: reading response: %w", method, p, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		b := strings.TrimSpace(clean(string(body)))
+		// Never echo the token even if a server reflects it: redact before
+		// truncating, so a cut can't leave part of it behind.
+		b := strings.ReplaceAll(string(body), tok, "[redacted]")
+		b = strings.TrimSpace(clean(b))
 		if len(b) > maxErrBody {
 			b = b[:maxErrBody] + "…"
 		}
-		// Belt and braces: never echo the token even if a server reflects it.
-		b = strings.ReplaceAll(b, tok, "[redacted]")
 		return resp.StatusCode, &apiError{Method: method, Path: p, Status: resp.StatusCode, Body: b}
 	}
 	if out != nil {
