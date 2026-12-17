@@ -49,9 +49,21 @@ safe_for_root() {
     [ -z "$(find "$1" -maxdepth 0 \( -perm -0002 -o -perm -0020 \) -print)" ]
 }
 # safe_tree: d and every directory above it are root's alone, so no one
-# else can have swapped any part of the path.
+# else can have swapped any part of the path. Both paths are walked: the
+# logical one (a symlink on it must be root's, in a directory that is
+# root's alone, so the account can't have planted it) and the physical one
+# it leads to (macOS: /var -> /private/var).
 safe_tree() {
-  # Walk the physical path (macOS: /var -> /private/var).
+  t=$1
+  while :; do
+    if [ -L "$t" ]; then
+      [ "$(uidof "$t")" = 0 ] || return 1
+    else
+      safe_for_root "$t" || return 1
+    fi
+    [ "$t" = / ] && break
+    t=$(dirname -- "$t")
+  done
   t=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
   while :; do
     safe_for_root "$t" || return 1
