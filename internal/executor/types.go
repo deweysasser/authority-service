@@ -1,0 +1,8 @@
+package executor
+
+// The built-in workflow types.
+import (
+	_ "github.com/deweysasser/approval-service/internal/workflow/execwf"
+	_ "github.com/deweysasser/approval-service/internal/workflow/sshca"
+	_ "github.com/deweysasser/approval-service/internal/workflow/sshkeys"
+)

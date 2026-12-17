@@ -80,7 +80,7 @@ func (c *Client) do(ctx context.Context, method, path string, hdr http.Header, b
 		}
 		return e
 	}
-	if out == nil {
+	if out == nil || resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
@@ -141,9 +141,10 @@ func (c *Client) Close(ctx context.Context, id string, actedOn *int, note string
 
 // Me returns the caller's identity.
 type Me struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
-	Name string `json:"name"`
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Name  string `json:"name"`
+	State string `json:"state"`
 }
 
 // Me returns who the token belongs to.
