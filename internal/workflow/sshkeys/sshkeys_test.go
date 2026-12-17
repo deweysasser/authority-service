@@ -458,3 +458,26 @@ func TestRemoteAsRootDropsToAccount(t *testing.T) {
 	require.NoError(t, err, "the edit ran through runuser")
 	assert.Equal(t, "deploy\n", string(b))
 }
+
+// TestRemoteAsRootRechecksPinnedDir: when root stays root because the key
+// directory looked root's alone, the directory it actually entered is
+// checked again; one swapped in between is refused. A fake stat reports
+// the path as root's and the entered directory (".") as the account's.
+func TestRemoteAsRootRechecksPinnedDir(t *testing.T) {
+	bin := t.TempDir()
+	fake := map[string]string{
+		"id":      "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ]; then echo 0; else echo 4242; fi\n",
+		"stat":    "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = . ]; then echo 4242; else echo 0; fi\n",
+		"runuser": "#!/bin/sh\necho \"runuser must not run\" >&2\nexit 9\n",
+	}
+	for name, script := range fake {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f := newFixture(t, true, "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+	tk := task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"db-2"}, "account": "deploy"})
+	_, err := f.k.Grant(context.Background(), tk)
+	require.ErrorContains(t, err, "changed underfoot")
+	assert.Empty(t, f.read(t, "db-2", "deploy"))
+}

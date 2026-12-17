@@ -85,12 +85,22 @@ if [ ! -d "$dir" ]; then
   if [ ! -s "$work/new" ]; then exit 0; fi
   mkdir -p -- "$(dirname -- "$dir")"
   cd -P -- "$(dirname -- "$dir")"
-  mkdir -m 700 -- "$(basename -- "$dir")"
-  if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then chown -h -- "$owner" "$(basename -- "$dir")"; fi
+  # As root for another account the parent is root's alone; the new
+  # directory stays root's too (0755: sshd accepts it, the account can read
+  # its keys), so nothing below is the account's.
+  dmode=700
+  if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then dmode=755; fi
+  mkdir -m "$dmode" -- "$(basename -- "$dir")"
   cd -P -- "$(basename -- "$dir")"
 else
   if [ -L "$dir" ]; then echo "refusing to follow a symlink: $dir" >&2; exit 4; fi
   cd -P -- "$dir"
+fi
+# The working directory is now pinned: check it, not the path, which
+# could have been swapped since. Root carries on only in a directory no
+# one else can write.
+if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && ! safe_for_root .; then
+  echo "refusing: $dir is not root's alone (changed underfoot?)" >&2; exit 4
 fi
 for f in "$base" "$base.lock"; do
   if [ -L "$f" ]; then echo "refusing to follow a symlink: $dir/$f" >&2; exit 4; fi
