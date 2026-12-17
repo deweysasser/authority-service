@@ -25,6 +25,8 @@ type Options struct {
 	Server ServerCmd `cmd:"" help:"Run the approval server"`
 	Admin  AdminCmd  `cmd:"" help:"Offline administration (opens the database directly)"`
 
+	Login    LoginCmd    `cmd:"" help:"Sign the CLI in through the browser"`
+	Open     OpenCmd     `cmd:"" help:"Open a request's approval page"`
 	Ask      AskCmd      `cmd:"" help:"Ask for approval (client token)"`
 	Status   StatusCmd   `cmd:"" help:"Show a request"`
 	Watch    WatchCmd    `cmd:"" help:"Print each result revision of a request until it ends"`

@@ -35,10 +35,16 @@ const (
 // APIFlags are the connection flags of every client command.
 type APIFlags struct {
 	ServerURL string `name:"server" env:"APPROVAL_SERVER" default:"http://127.0.0.1:8080" help:"Server base URL"`
-	Token     string `env:"APPROVAL_TOKEN" required:"" help:"API token (apc_ for askers, aph_/apa_ for voters)"`
+	Token     string `env:"APPROVAL_TOKEN" help:"API token (apc_ for askers, aph_/apa_ for voters); default: the one saved by 'approval login'"`
 }
 
-func (f APIFlags) client() *client.Client { return client.New(f.ServerURL, f.Token) }
+func (f APIFlags) client() *client.Client {
+	tok := f.Token
+	if tok == "" {
+		tok = savedToken(f.ServerURL)
+	}
+	return client.New(f.ServerURL, tok)
+}
 
 func readFileOrEmpty(path string) ([]byte, error) {
 	if path == "" {

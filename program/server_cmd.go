@@ -9,15 +9,30 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/deweysasser/approval-service/internal/auth"
 	"github.com/deweysasser/approval-service/internal/obs"
 	"github.com/deweysasser/approval-service/internal/server"
 	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/approval-service/internal/ui"
 )
+
+// readSecret reads a secret file, trimming the trailing newline.
+func readSecret(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path) // #nosec G304 -- operator-supplied path
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
 
 // dbFile is the database's name inside --data.
 const dbFile = "approval.db"
@@ -39,7 +54,15 @@ type ServerCmd struct {
 	VoteMaxAuthAge  time.Duration `default:"12h" env:"APPROVAL_VOTE_MAX_AUTH_AGE" help:"Oldest sign-in a human may vote under (0 disables)"`
 	PendingActorTTL time.Duration `default:"336h" help:"Prune actors left pending this long"`
 	AutoCloseAfter  time.Duration `default:"720h" help:"Close resolved requests this long after their last revision"`
-	TrustProxy      bool          `env:"APPROVAL_TRUST_PROXY" help:"Use X-Forwarded-For for per-address rate limits"`
+	TrustProxy      bool          `env:"APPROVAL_TRUST_PROXY" help:"Behind exactly one reverse proxy: use the address it appends to X-Forwarded-For"`
+
+	OIDCIssuer           string        `name:"oidc-issuer" env:"APPROVAL_OIDC_ISSUER" help:"OpenID Connect issuer URL for web sign-in"`
+	OIDCClientID         string        `name:"oidc-client-id" env:"APPROVAL_OIDC_CLIENT_ID" help:"OIDC client id"`
+	OIDCClientSecretFile string        `name:"oidc-client-secret-file" env:"APPROVAL_OIDC_CLIENT_SECRET_FILE" help:"File holding the OIDC client secret"`
+	OIDCAutoApprove      []string      `name:"oidc-auto-approve" env:"APPROVAL_OIDC_AUTO_APPROVE" help:"claim=value rules that make new humans active at first sign-in (e.g. groups=approvers)"`
+	OIDCACRValues        string        `name:"oidc-acr-values" env:"APPROVAL_OIDC_ACR_VALUES" help:"acr_values to request on step-up sign-ins"`
+	BootstrapAdmin       string        `env:"APPROVAL_BOOTSTRAP_ADMIN" help:"Verified email or subject that becomes admin at first sign-in while no admin exists"`
+	SessionTTL           time.Duration `default:"12h" env:"APPROVAL_SESSION_TTL" help:"Browser session lifetime"`
 
 	ready func(addr string) // test hook: called with the bound address
 }
@@ -67,6 +90,21 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	srv := server.New(server.Config{Store: st, PublicURL: public, Logger: log.Logger, Metrics: metrics,
 		MaxAuthAge: c.VoteMaxAuthAge, PendingActorTTL: c.PendingActorTTL, AutoCloseAfter: c.AutoCloseAfter,
 		TrustProxy: c.TrustProxy, Version: Version})
+	uiCfg := ui.Config{SessionTTL: c.SessionTTL, AutoApprove: c.OIDCAutoApprove, BootstrapAdmin: c.BootstrapAdmin}
+	if c.OIDCIssuer != "" {
+		secret, err := readSecret(c.OIDCClientSecretFile)
+		if err != nil {
+			return fmt.Errorf("oidc client secret: %w", err)
+		}
+		uiCfg.OIDC, err = auth.NewOIDC(ctx, auth.OIDCConfig{Issuer: c.OIDCIssuer, ClientID: c.OIDCClientID,
+			ClientSecret: secret, RedirectURL: strings.TrimRight(public, "/") + "/auth/callback", ACRValues: c.OIDCACRValues})
+		if err != nil {
+			return err
+		}
+	} else {
+		log.Warn().Msg("no --oidc-issuer: web sign-in is disabled")
+	}
+	srv.Mount(ui.New(srv, uiCfg).Mount)
 	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 
 	servers := []*http.Server{hs}
