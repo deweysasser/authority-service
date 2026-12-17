@@ -18,13 +18,14 @@ func TestLimiter(t *testing.T) {
 	now = now.Add(time.Second)
 	assert.True(t, l.allow("a"))
 	for i := range maxBuckets + 10 {
+		now = now.Add(time.Microsecond)
 		l.allow(fmt.Sprint(i))
 	}
 	assert.LessOrEqual(t, len(l.buckets), maxBuckets, "memory bounded")
-	assert.False(t, l.allow("new"), "fails closed while every bucket is drained")
-	assert.False(t, l.allow("a"), "existing drained buckets are not forgotten")
-	now = now.Add(time.Minute)
-	assert.True(t, l.allow("new"), "refilled buckets make room")
+	assert.True(t, l.allow("new"), "a new key is still tracked when full")
+	last := fmt.Sprint(maxBuckets + 9)
+	assert.True(t, l.allow(last), "second token of a recent key")
+	assert.False(t, l.allow(last), "recent buckets keep their state")
 }
 
 func TestClientIPUsesProxyAppendedEntry(t *testing.T) {
@@ -35,4 +36,6 @@ func TestClientIPUsesProxyAppendedEntry(t *testing.T) {
 	assert.Equal(t, "1.2.3.4", s.ClientIP(r), "the client-supplied left entry is ignored")
 	s.cfg.TrustProxy = false
 	assert.Equal(t, "10.0.0.1", s.ClientIP(r))
+	r.RemoteAddr = "[2001:db8:1:2:3:4:5:6]:443"
+	assert.Equal(t, "2001:db8:1:2::/64", s.ClientIP(r), "IPv6 grouped by /64")
 }

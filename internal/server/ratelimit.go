@@ -37,17 +37,7 @@ func (l *limiter) allow(key string) bool {
 	b, ok := l.buckets[key]
 	if !ok {
 		if len(l.buckets) >= maxBuckets {
-			// Bound memory: drop buckets that have refilled (they would
-			// start full anyway). If none can go, fail closed for new keys
-			// rather than forget drained ones.
-			for k, v := range l.buckets {
-				if l.refilled(v, now) >= l.burst {
-					delete(l.buckets, k)
-				}
-			}
-			if len(l.buckets) >= maxBuckets {
-				return false
-			}
+			l.evict(now)
 		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[key] = b
@@ -59,4 +49,25 @@ func (l *limiter) allow(key string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// evict makes room: buckets that have refilled go first (they would start
+// full anyway), then the least recently used one. Keys are grouped (IPv6
+// by /64) before they get here, so recycling a bucket takes more than
+// maxBuckets distinct networks, and nobody is locked out.
+func (l *limiter) evict(now time.Time) {
+	var oldest string
+	var oldestAt time.Time
+	for k, v := range l.buckets {
+		if l.refilled(v, now) >= l.burst {
+			delete(l.buckets, k)
+			continue
+		}
+		if oldest == "" || v.last.Before(oldestAt) {
+			oldest, oldestAt = k, v.last
+		}
+	}
+	if len(l.buckets) >= maxBuckets && oldest != "" {
+		delete(l.buckets, oldest)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -303,15 +304,30 @@ func (s *Server) ClientIP(r *http.Request) string {
 				last = last[i+1:]
 			}
 			if ip := strings.TrimSpace(last); ip != "" {
-				return ip
+				return limitKey(ip)
 			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		return limitKey(r.RemoteAddr)
 	}
-	return host
+	return limitKey(host)
+}
+
+// limitKey groups addresses for rate limits: IPv6 by /64, since one host
+// commonly holds a whole /64.
+func limitKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		p, _ := addr.Prefix(64)
+		return p.String()
+	}
+	return addr.String()
 }
 
 // AllowRegistration rate-limits self-registration by source IP.
