@@ -46,23 +46,54 @@ while [ "$i" -lt "$n" ]; do
 done
 cat > "$work/new"
 dir=$(dirname -- "$path")
+base=$(basename -- "$path")
+case "$base" in ''|.|..) echo "bad path" >&2; exit 2 ;; esac
+asroot=0
+if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then asroot=1; fi
+uidof() { stat -c %u -- "$1" 2>/dev/null || stat -f %u -- "$1"; }
+# Work from inside the directory: once there, a symlink swapped onto the
+# path can't redirect anything. As root, the directory reached must be the
+# account's own, so a swap before the cd is refused too.
 if [ ! -d "$dir" ]; then
   if [ ! -s "$work/new" ]; then exit 0; fi
-  mkdir -p -- "$dir"
-  chmod 700 -- "$dir"
-  if [ "$(id -u)" = 0 ]; then chown -- "$owner" "$dir" 2>/dev/null || true; fi
+  parent=$(dirname -- "$dir")
+  name=$(basename -- "$dir")
+  if [ ! -d "$parent" ]; then
+    # As the account itself nothing crosses a privilege boundary; as root
+    # only the last level (e.g. ~/.ssh) is ever created.
+    if [ "$asroot" = 1 ]; then echo "refusing: $parent does not exist" >&2; exit 4; fi
+    mkdir -p -- "$parent"
+  fi
+  cd -P -- "$parent"
+  if [ "$asroot" = 1 ]; then
+    pu=$(uidof .)
+    if [ "$pu" != 0 ] && [ "$pu" != "$(id -u -- "$owner")" ]; then
+      echo "refusing: $parent is not owned by $owner or root" >&2; exit 4
+    fi
+  fi
+  mkdir -m 700 -- "$name"
+  if [ "$asroot" = 1 ]; then chown -h -- "$owner" "$name"; fi
+  cd -P -- "$name"
+else
+  if [ -L "$dir" ]; then echo "refusing to follow a symlink: $dir" >&2; exit 4; fi
+  cd -P -- "$dir"
 fi
-for f in "$dir" "$path" "$path.lock"; do
-  if [ -L "$f" ]; then echo "refusing to follow a symlink: $f" >&2; exit 4; fi
+if [ "$asroot" = 1 ] && [ "$(uidof .)" != "$(id -u -- "$owner")" ]; then
+  echo "refusing: $dir is not owned by $owner" >&2; exit 4
+fi
+for f in "$base" "$base.lock"; do
+  if [ -L "$f" ]; then echo "refusing to follow a symlink: $dir/$f" >&2; exit 4; fi
 done
 if command -v flock >/dev/null 2>&1; then
-  exec 9>>"$path.lock"
+  exec 9>>"$base.lock"
   flock -w 60 9
 fi
+if [ -L "$base" ]; then echo "refusing to follow a symlink: $path" >&2; exit 4; fi
+path=$base
 if [ ! -e "$path" ] && [ ! -s "$work/new" ]; then exit 0; fi
 src=$path
 if [ ! -e "$path" ]; then src=/dev/null; fi
-tmp=$(mktemp "$path.XXXXXX")
+tmp=$(mktemp "./$path.XXXXXX")
 awk -v idf="$work/ids" -v mode="$mode" -v out="$tmp" -v rem="$work/removed" '
 FILENAME == idf { ids["approval:" $0] = 1; next }
 {

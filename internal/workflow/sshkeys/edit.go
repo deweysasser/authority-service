@@ -116,19 +116,52 @@ func openKeyDir(dir string) (*os.Root, error) {
 	return root, nil
 }
 
-func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
+// makeKeyDir creates the last level of dir (e.g. ~/.ssh) inside its
+// opened parent, so nothing is created or re-moded through a symlink. As
+// root for another account the parent must exist and be the account's or
+// root's.
+func makeKeyDir(dir, owner string) error {
+	parent, name := filepath.Dir(dir), filepath.Base(dir)
+	if _, err := os.Lstat(parent); errors.Is(err, fs.ErrNotExist) {
+		if asRootFor(owner) {
+			return fmt.Errorf("%s does not exist", parent)
+		}
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return err
+		}
+	}
+	pr, err := openKeyDir(parent)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = pr.Close() }()
+	if asRootFor(owner) {
+		st, err := pr.Stat(".")
+		if err != nil {
+			return err
+		}
+		if !ownedByAccount(st, owner) && !ownedByAccount(st, "root") {
+			return fmt.Errorf("%s is not owned by %s or root", parent, owner)
+		}
+	}
+	if err := pr.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if err := pr.Chmod(name, 0o700); err != nil {
+		return err
+	}
+	return chownIn(pr, name, owner)
+}
+
+func (localEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 	dir, base := filepath.Dir(r.path), filepath.Base(r.path)
 	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
 		if len(r.add) == 0 {
 			return nil, nil
 		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := makeKeyDir(dir, r.owner); err != nil {
 			return nil, err
 		}
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return nil, err
-		}
-		chownNew(dir, r.owner)
 	} else if err != nil {
 		return nil, err
 	}
@@ -137,6 +170,11 @@ func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
+	if st, err := root.Stat("."); err != nil || !ownedByAccount(st, r.owner) {
+		// Running as root for another account: only that account's own
+		// directory is edited (a swapped ~/.ssh is refused).
+		return nil, fmt.Errorf("%s is not owned by %s", dir, r.owner)
+	}
 
 	for _, n := range []string{base, base + ".lock"} {
 		if st, err := root.Lstat(n); err == nil && st.Mode()&fs.ModeSymlink != 0 {
@@ -148,7 +186,7 @@ func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
 		return nil, fmt.Errorf("lock: %w", err)
 	}
 	defer func() { _ = lf.Close() }()
-	unlock, err := lockFD(lf)
+	unlock, err := lockFD(ctx, lf)
 	if err != nil {
 		return nil, fmt.Errorf("lock: %w", err)
 	}

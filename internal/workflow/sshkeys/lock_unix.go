@@ -3,26 +3,58 @@
 package sshkeys
 
 import (
+	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/user"
 	"strconv"
 	"syscall"
+	"time"
 )
 
+// lockWait bounds how long an edit waits for another holder of the lock.
+const lockWait = 60 * time.Second
+
 // lockFD takes an exclusive flock on an open file and returns its release.
-func lockFD(f *os.File) (func(), error) {
-	var err error
+// It gives up after lockWait or when ctx ends, so a lock held forever (by
+// the account owner, say) fails the task instead of stalling the instance.
+func lockFD(ctx context.Context, f *os.File) (func(), error) {
+	deadline := time.Now().Add(lockWait)
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
-		if err != syscall.EINTR {
-			break
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%s is locked by someone else", f.Name())
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if err != nil {
-		return nil, err
+}
+
+// ownedByAccount reports whether fi belongs to account; true unless running
+// as root on behalf of another account.
+func ownedByAccount(fi fs.FileInfo, account string) bool {
+	uid, _, ok := accountIDs(account)
+	if !ok || uid == 0 {
+		return true
 	}
-	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }, nil
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == uid
+}
+
+// asRootFor reports whether edits for account run with root's privileges.
+func asRootFor(account string) bool {
+	uid, _, ok := accountIDs(account)
+	return ok && uid != 0
 }
 
 // chownLike gives f the owner of old, when running as root.
@@ -42,11 +74,13 @@ func chownFile(f *os.File, account string) {
 	}
 }
 
-// chownNew gives a newly created path to account, when running as root.
-func chownNew(path, account string) {
+// chownIn gives a newly created name in root to account, when running as
+// root, without following symlinks.
+func chownIn(root *os.Root, name, account string) error {
 	if uid, gid, ok := accountIDs(account); ok {
-		_ = os.Lchown(path, uid, gid)
+		return root.Lchown(name, uid, gid)
 	}
+	return nil
 }
 
 func accountIDs(account string) (int, int, bool) {
