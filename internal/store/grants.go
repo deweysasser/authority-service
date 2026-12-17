@@ -95,8 +95,14 @@ func requestWorkflow(ctx context.Context, q querier, requestID string) (instance
 // grant run in order; a leased one finishes first.
 func (s *Store) queueTask(ctx context.Context, tx *sql.Tx, grantID, kind string) error {
 	now := toMS(s.now())
-	if _, err := tx.ExecContext(ctx, `UPDATE grant_tasks SET state = 'superseded', done_at = ?
-		WHERE grant_id = ? AND state = 'queued'`, now, grantID); err != nil {
+	// A queued revoke is never superseded by a grant or update: it takes
+	// back what is installed (a failed grant's cleanup, say) and runs
+	// first, since tasks of a grant run in order.
+	q := `UPDATE grant_tasks SET state = 'superseded', done_at = ? WHERE grant_id = ? AND state = 'queued'`
+	if kind != workflow.KindRevoke {
+		q += ` AND kind != 'revoke'`
+	}
+	if _, err := tx.ExecContext(ctx, q, now, grantID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO grant_tasks (id, grant_id, kind, state, next_at, created_at)
@@ -601,8 +607,9 @@ func (s *Store) failStuckTasks(ctx context.Context, tx *sql.Tx) error {
 	now := s.now()
 	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.grant_id, g.request_id, t.kind, i.name, g.state, t.attempts, t.created_at
 		FROM grant_tasks t JOIN grants g ON g.id = t.grant_id JOIN workflow_instances i ON i.id = g.instance_id
-		WHERE t.kind IN ('grant', 'update') AND t.state IN ('queued', 'leased') AND t.created_at < ?
-		  AND g.state IN ('provisioning', 'updating')`, toMS(now.Add(-s.policy().RetryLimit)))
+		WHERE t.kind IN ('grant', 'update') AND t.created_at < ?
+		  AND (t.state = 'queued' OR (t.state = 'leased' AND t.lease_expires_at < ?))
+		  AND g.state IN ('provisioning', 'updating')`, toMS(now.Add(-s.policy().RetryLimit)), toMS(now))
 	if err != nil {
 		return err
 	}

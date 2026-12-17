@@ -323,6 +323,11 @@ func TestGrantFailureAndRetry(t *testing.T) {
 	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State)
 	task = f.claim(t)
 	require.NotNil(t, task)
+	require.Equal(t, workflow.KindRevoke, task.Kind, "the failed attempt's cleanup first")
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
+	task = f.claim(t)
+	require.NotNil(t, task)
+	require.Equal(t, workflow.KindGrant, task.Kind)
 	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
 	assert.Contains(t, events(drain(t, f.fixture)), "channel:grant_active")
 
@@ -528,4 +533,34 @@ func TestStuckGrantFails(t *testing.T) {
 		Scope: scope.Values{"account": raw("app")}})
 	require.NoError(t, err)
 	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State, "a new revision retries")
+}
+
+// TestCleanupRevokeRunsBeforeRetry: re-provisioning a failed grant keeps
+// the cleanup revoke, which runs first; a live lease isn't swept as stuck.
+func TestCleanupRevokeRunsBeforeRetry(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "half done"}))
+	require.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State)
+
+	require.NoError(t, f.s.RetryGrant(ctx, human(f.carl), false, r.ID))
+	first := f.claim(t)
+	require.NotNil(t, first)
+	assert.Equal(t, workflow.KindRevoke, first.Kind, "the cleanup isn't superseded and runs first")
+
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, first.LeaseID, workflow.Outcome{}))
+
+	// A grant task created long ago but leased now (its executor is alive)
+	// isn't swept as stuck.
+	f.clk.Add(DefaultGrantRetryLimit + time.Minute)
+	next := f.claim(t)
+	require.NotNil(t, next)
+	assert.Equal(t, workflow.KindGrant, next.Kind)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, next.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{"x":1}`)}),
+		"its lease survived the stuck sweep")
+	assert.Equal(t, workflow.StateActive, f.grant(t, r.ID).State)
 }
