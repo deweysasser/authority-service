@@ -195,6 +195,53 @@ instances:
       accounts: [app, deploy]
 ```
 
+**Verified approvals** (`workflows put … --evidence`, spec §9.6): every human
+approval on that instance goes through a fresh IdP sign-in whose OIDC nonce is a
+hash of the instance, request, requester (name and IdP identity), scope
+declaration, seat, vote revision, granted scope and duration. The ID token is
+stored with the vote and handed to the executor with the task. An executor
+instance with an `evidence` section verifies the tokens against the IdP's keys
+and recomputes the quorum itself, so a compromised server can't forge approvals:
+
+```yaml
+instances:
+  root-ssh:
+    type: ssh-ca
+    max_duration: 1h
+    evidence:
+      issuer: https://dex.example
+      client_id: approval
+      approvals: 2                # distinct verified humans (seats and subjects)
+      max_auth_age: 10m
+      require_claims: [groups=sre]
+    config: {…}
+```
+
+Agents can still vote on such requests, but their votes don't count at the
+executor; API votes by humans get `401 verified-vote-required`.
+
+**`ssh-authorized-keys` command mode**: instead of editing files on hosts, the
+executor serves current keys to sshd's `AuthorizedKeysCommand` (instant revoke,
+nothing on the hosts' disks; logins need the executor reachable):
+
+```yaml
+  db-keys:
+    type: ssh-authorized-keys
+    max_duration: 4h
+    config:
+      mode: command
+      command: {listen: "10.0.0.5:7441", token_file: /etc/approval/akc.token,
+                tls_cert: /etc/approval/akc.crt, tls_key: /etc/approval/akc.key}
+      hosts: {db-1: {}, db-2: {}}
+      accounts: [app, deploy]
+```
+
+```
+# /etc/ssh/sshd_config on db-2
+AuthorizedKeysCommand /usr/local/bin/approval-service authorized-keys --executor https://exec-a:7441 --host db-2 --token-file /etc/approval/akc.token --ca-file /etc/approval/akc-ca.pem %u
+AuthorizedKeysCommandUser approval-akc
+```
+
 Scope file for `ask` is a schema (`{"fields": [...]}`, spec §4.5); for
 `vote --scope-file` and `ask --standing` it is values (`{"field": value}`).
 
