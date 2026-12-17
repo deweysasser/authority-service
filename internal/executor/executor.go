@@ -267,6 +267,18 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 	defer mu.Unlock()
 	switch t.Kind {
 	case workflow.KindGrant, workflow.KindUpdate:
+		// Record the deadline before touching anything: a grant that fails
+		// halfway (one host done, the next unreachable) is still revoked
+		// on this executor's clock if the server is gone.
+		prev, known := e.state.Get(t.GrantID)
+		installed := t.Installed
+		if known && len(installed) == 0 {
+			installed = prev.Installed
+		}
+		if err := e.state.Put(t.GrantID, LocalGrant{Instance: t.Instance, RequestID: t.RequestID,
+			ValidUntil: *t.ValidUntil, Installed: installed}); err != nil {
+			return workflow.Outcome{}, fmt.Errorf("saving state: %w", err)
+		}
 		var out workflow.Outcome
 		var err error
 		if t.Kind == workflow.KindGrant {
@@ -277,7 +289,8 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 		if err != nil {
 			return workflow.Outcome{}, err
 		}
-		// Remember it first: the deadline holds even if reporting fails.
+		// Remember what was installed: the deadline holds even if
+		// reporting fails.
 		if err := e.state.Put(t.GrantID, LocalGrant{Instance: t.Instance, RequestID: t.RequestID,
 			ValidUntil: *t.ValidUntil, Installed: out.Installed}); err != nil {
 			return workflow.Outcome{}, fmt.Errorf("saving state: %w", err)
@@ -340,19 +353,28 @@ func (e *Executor) Reconcile(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// reconcileInstance holds the instance lock from listing to removal, so a
-// grant installed meanwhile can't be mistaken for an orphan.
+// reconcileListTimeout bounds one reconcile's listing of the server's grants.
+const reconcileListTimeout = 2 * time.Minute
+
+// reconcileInstance removes what the server doesn't list as active. A
+// grant installed while the list was fetched is in local state and kept.
 func (e *Executor) reconcileInstance(ctx context.Context, name string) error {
-	mu := e.locks[name]
-	mu.Lock()
-	defer mu.Unlock()
+	// List outside the instance lock, so a slow server can't hold up
+	// grants and deadline revokes; grants this executor records while the
+	// list is fetched count as active.
+	before := map[string]bool{}
+	for id := range e.state.Snapshot() {
+		before[id] = true
+	}
 	active := map[string]bool{}
 	now := e.o.Now()
+	lctx, cancel := context.WithTimeout(ctx, reconcileListTimeout)
+	defer cancel()
 	path := fmt.Sprintf("/executor/%s/grants?instance=%s", url.PathEscape(e.id), url.QueryEscape(name))
 	if e.o.GrantPage > 0 {
 		path += fmt.Sprintf("&limit=%d", e.o.GrantPage)
 	}
-	err := e.o.API.All(ctx, path, func(raw json.RawMessage) error {
+	err := e.o.API.All(lctx, path, func(raw json.RawMessage) error {
 		var page struct {
 			Grants []workflow.ActiveGrant `json:"grants"`
 		}
@@ -374,6 +396,14 @@ func (e *Executor) reconcileInstance(ctx context.Context, name string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("listing grants: %w", err)
+	}
+	mu := e.locks[name]
+	mu.Lock()
+	defer mu.Unlock()
+	for id, g := range e.state.Snapshot() {
+		if g.Instance == name && !before[id] {
+			active[id] = true
+		}
 	}
 	removed, err := e.o.Types[name].Reconcile(ctx, active)
 	if err != nil {

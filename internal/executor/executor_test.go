@@ -238,3 +238,31 @@ func TestReconcileSpansPages(t *testing.T) {
 		assert.Contains(t, got, "approval:"+id, "a grant on a later page survives")
 	}
 }
+
+// TestFailedGrantKeepsLocalDeadline: a grant that fails partway still
+// leaves a local deadline record, so whatever it did install is revoked
+// on this executor's clock even if the server is gone.
+func TestFailedGrantKeepsLocalDeadline(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newEnv(t, time.Hour)
+	ctx := context.Background()
+	dir := filepath.Dir(e.keys)
+	require.NoError(t, os.MkdirAll(dir, 0o500)) // not writable: the edit fails
+	id := e.request(t, 20*time.Minute)
+	e.step(t)
+	g, err := e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+	require.NotEqual(t, workflow.StateActive, g.State)
+	rec, ok := e.ex.State().Get(g.ID)
+	require.True(t, ok, "the deadline was recorded before the attempt")
+	assert.Equal(t, "prod-ssh", rec.Instance)
+
+	require.NoError(t, os.Chmod(dir, 0o700))
+	e.ts.Close() // the server is gone
+	e.clk.Add(21 * time.Minute)
+	e.ex.RunDeadlines(ctx)
+	_, ok = e.ex.State().Get(g.ID)
+	assert.False(t, ok, "revoked at the deadline and forgotten")
+}
