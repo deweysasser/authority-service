@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"testing"
 	"time"
 
@@ -74,7 +75,9 @@ func TestLoginThroughBrowser(t *testing.T) {
 	require.NoError(t, err)
 	fi, err := os.Stat(p)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+	if runtime.GOOS != "windows" { // no Unix modes there
+		assert.Equal(t, os.FileMode(0o600), fi.Mode().Perm())
+	}
 	assert.Equal(t, filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "approval", "credentials.json"), p)
 
 	out := must(t, "inbox", "--server", base)
