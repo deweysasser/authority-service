@@ -25,6 +25,7 @@ var helpText = map[string][2]string{
 	"delegate":      {"Delegate", "Hand your seat to someone else for this request. You can still vote it yourself."},
 	"escalate":      {"Escalate", "Hand this seat back to the human above you, with a note."},
 	"grant":         {"Grant", "What the workflow has carried out for this approval."},
+	"workflow":      {"Workflow", "What carries out an approval: an executor installs it, changes it when the result changes, and takes it back when it ends."},
 	"tab_pending":   {"Pending", "Requests waiting on your vote."},
 	"tab_delegated": {"Delegated out", "Pending requests you delegated to someone else."},
 	"tab_open":      {"Open", "Resolved requests that can still change, or whose approval still runs."},

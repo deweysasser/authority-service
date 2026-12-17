@@ -5,6 +5,7 @@
     {{template "dt" (help "code")}}<dd><span class="code-big">{{$r.Code}}</span></dd>
     {{template "dt" (help "asker")}}<dd><span class="asker">{{$r.Client.Name}}</span>{{with $r.Standing}} <span class="muted">via standing request <code>{{.Name}}</code></span>{{end}}</dd>
     {{with $r.RequestedBy}}{{template "dt" (help "requester")}}<dd>{{template "ref" .}}</dd>{{end}}
+    {{with $p.Workflow}}{{template "dt" (help "workflow")}}<dd>{{template "workflow" .}}</dd>{{end}}
     {{template "dt" (help "waiting")}}<dd>{{template "time" $r.CreatedAt}} <span class="muted">({{ago $r.CreatedAt}})</span></dd>
     {{with $r.ExpiresAt}}{{template "dt" (help "expires")}}<dd>{{template "time" .}} · <time class="countdown" datetime="{{iso .}}"></time></dd>{{end}}
     {{template "dt" (help "quorum")}}<dd>{{$r.Quorum}} of {{len $r.Seats}}{{if $r.Veto}}, any reject vetoes{{end}}</dd>
@@ -87,7 +88,7 @@
 {{end}}
 {{end}}
 
-{{define "live"}}{{$r := .R}}
+{{define "live"}}{{$p := .}}{{$r := .R}}
 <div id="live" hx-get="/r/{{$r.ID}}/panel" hx-trigger="every 10s" hx-swap="outerHTML">
 {{with $r.Result}}
 <div class="banner {{.Status}}" role="status">
@@ -120,10 +121,25 @@
   <ol class="timeline">{{range $r.History}}<li>{{template "status" .Status}} {{.Reason}} · {{template "time" .At}}{{with .ValidUntil}} · until {{when .}}{{end}}</li>{{end}}</ol>
 </section>
 {{end}}
-{{with .Grant}}
-<section class="card"><h2>{{(help "grant").Label}}{{template "help" (help "grant")}}</h2>{{template "grant" .}}</section>
+{{with $p.Grant}}
+<section class="card" id="grant"><h2>{{(help "grant").Label}}{{template "help" (help "grant")}}</h2>{{$g := $p.Grant}}
+<p>{{template "status" $g.State}}
+  {{- with $g.Details}} {{.}}{{end}}
+  {{- with $g.Since}} · since {{template "time" .}}{{end}}
+  {{- if and $g.ValidUntil (eq $g.State "active")}} · ends {{when $g.ValidUntil}} <time class="countdown" datetime="{{iso $g.ValidUntil}}"></time>{{end}}</p>
+{{if and (eq $g.State "active") (eq $g.Caps.EarlyEnd "no")}}<p class="notice small">This grant can't be ended early: it stays valid until it expires, even if the approval ends.</p>{{end}}
+{{with $g.LastError}}<p class="notice error">{{.}}</p>{{end}}
+{{if eq $g.State "revoke_failed"}}<p class="notice error"><strong>Revoking keeps failing.</strong> The executor retries until it succeeds; admins have been told.</p>{{end}}
+<div class="actions">
+{{if and (eq $g.State "failed") (or $p.Requester $p.Admin)}}<form method="post" action="/r/{{$r.ID}}/retry-grant" class="inline">{{template "csrf" $p.CSRF}}<button type="submit">Retry</button></form>{{end}}
+{{if and $p.Requester $r.Result (eq $r.Result.Status "approved")}}<form method="post" action="/r/{{$r.ID}}/done" class="inline">{{template "csrf" $p.CSRF}}<button type="submit" class="danger">I'm done</button></form>{{end}}
+</div>
+</section>
 {{end}}
 </div>
 {{end}}
 
-{{define "grant"}}<pre class="wrap small">{{printf "%+v" .}}</pre>{{end}}
+{{define "workflow"}}<code>{{.Name}}</code> <span class="muted">({{.Type}})</span>
+  {{- if not .Caps.NativeExpiry}} · <span class="badge state-pending">no native expiry</span>{{end}}
+  {{- if eq .Caps.EarlyEnd "no"}} · <span class="badge prio-high">can't be ended early</span>{{else if eq .Caps.EarlyEnd "krl"}} · <span class="muted">ends early through a revocation list</span>{{end}}
+{{- end}}

@@ -35,8 +35,17 @@ Request states: `pending` → `approved`/`rejected` (resolved, still open) →
 `closed`/`lapsed`; or `withdrawn` (asker) / `expired` (`expires_at` passed
 unresolved). Silence is never approval.
 
-Workflows and executors (spec §9: SSH keys, SSH CA, OneCLI, exec) are not
-implemented yet.
+**Workflows** carry an approval out (spec §9). A standing request bound to a
+workflow instance lets requesters file cases for themselves; an **executor**,
+deployed near the resource and holding its secrets, installs the grant, changes
+it when the result narrows, and takes it back when the result ends. Built-in
+types: `ssh-authorized-keys` (tagged lines with `expiry-time=`), `ssh-ca`
+(short-lived certificates, optional KRL for early end) and `exec` (your own
+commands, JSON in and out). Expiry is enforced three times: natively where the
+mechanism can, by the executor on its own clock (even with the server down),
+and by the server's lapse timer plus periodic reconcile. Revoking never gives
+up; a stuck revoke alerts (`approval_grants_revoke_failed`). Only admins can
+create or edit a workflow-backed standing request.
 
 ## Quick start (compose)
 
@@ -146,6 +155,44 @@ approval admin create-agent --name N --operator HUMAN
 approval admin create-client --owner HUMAN --name N        # prints apc_ token once
 approval admin accept-client --human HUMAN --client N
 approval admin issue-token --actor N                       # prints aph_/apa_ token once
+```
+
+Workflows (requesters, admins, executors):
+
+```sh
+approval request prod-ssh --set account=app --set hosts=db-2 -d 1h -j "OPS-4411"
+#   sends only a public key (generates ~/.ssh/approval_prod-ssh unless --key),
+#   prints link + code, waits; writes <key>-cert.pub and ssh-add -t for ssh-ca
+approval done <id>                                  # relinquish now
+approval retry-grant <id>                           # after a failed grant
+approval workflows put prod-ssh --type ssh-ca --group prod --max-duration 8h [--krl]
+approval executor register --server URL --name zone-a      # prints apx_ token
+approval executors approve zone-a --group prod
+approval executor --config executor.yaml --state /var/lib/approval-executor
+approval executor test --config executor.yaml --instance prod-ssh --set account=deploy
+```
+
+Executor config (secrets stay on the executor; `max_duration` is a hard local
+limit the server can't override):
+
+```yaml
+server: https://approvals.example
+token_file: /etc/approval/executor.token
+reconcile_interval: 5m
+instances:
+  prod-ssh:
+    type: ssh-ca
+    max_duration: 8h
+    config:
+      ca_key: /etc/approval/ca            # 0400, executor user
+      principals: {app: ["{user}"], deploy: [deploy]}
+      krl: {path: /var/lib/approval-executor/prod.krl, publish: [rsync, "{krl}", "bastion:/etc/ssh/revoked_keys"]}
+  db-keys:
+    type: ssh-authorized-keys
+    max_duration: 4h
+    config:
+      hosts: {db-1: {ssh: "root@db-1.internal"}, db-2: {local: true}}
+      accounts: [app, deploy]
 ```
 
 Scope file for `ask` is a schema (`{"fields": [...]}`, spec §4.5); for

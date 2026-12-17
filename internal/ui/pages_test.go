@@ -7,12 +7,15 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/deweysasser/approval-service/internal/auth/oidctest"
+	"github.com/deweysasser/approval-service/internal/scope"
 	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/approval-service/internal/workflow"
 )
 
 // TestFullFlowNoCLI is phase 5's exit criterion: everything through the
@@ -153,4 +156,87 @@ func TestStandingNotVisibleToStrangers(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, code)
 	code, _, _ = e.get(dana, "/standing-requests/secret-thing")
 	assert.Equal(t, http.StatusOK, code, "panel members see it")
+}
+
+// TestGrantPanel: a workflow-backed request shows its workflow before the
+// vote, the grant after it, and "I'm done" to the requester.
+func TestGrantPanel(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	dana := e.browser()
+	e.signIn(dana) // dana: an approver
+	e.idp.SetUser(oidctest.User{Subject: "erin", PreferredUsername: "erin", Groups: []string{"approvers"}})
+	erin := e.browser()
+	e.signIn(erin) // erin: the requester
+
+	alice, _ := e.st.ActorByName(ctx, "alice")
+	require.NoError(t, e.st.GrantRole(ctx, store.AdminCLI, alice.ID, store.RoleAdmin))
+	require.NoError(t, e.st.AcceptClient(ctx, store.AdminCLI, "dana", "broker"))
+	_, err := e.st.PutInstance(ctx, store.AdminCLI, "prod-ssh", store.InstanceInput{Type: "ssh-ca", Group: "prod"})
+	require.NoError(t, err)
+	x, _, err := e.st.RegisterExecutor(ctx, "zone-a", "")
+	require.NoError(t, err)
+	_, err = e.st.SetExecutor(ctx, store.AdminCLI, x.ID, "approve", []string{"prod"})
+	require.NoError(t, err)
+	_, err = e.st.CreateStanding(ctx, store.Principal{Kind: "human", ID: alice.ID, Name: "alice"}, store.StandingInput{
+		Client: "broker", Key: "prod-ssh", Panel: []string{"dana"}, Title: "Prod SSH", Workflow: "prod-ssh",
+		Requesters: &store.Requesters{Humans: []string{"*"}},
+		Duration:   &scope.DurationPolicy{Requested: scope.Duration(time.Hour), Required: true},
+		Scope: scope.Schema{Fields: []scope.Field{
+			{Name: "account", Type: scope.TypeLevel, Values: []string{"app"}, Requested: raw("app")},
+			{Name: "public_key", Type: scope.TypeText, Requested: raw("")},
+		}}})
+	require.NoError(t, err)
+
+	code, page, u := e.post(erin, "/s/prod-ssh/new", url.Values{"csrf": {csrfOf(t, mustGet(t, e, erin, "/s/prod-ssh/new"))},
+		"public_key": {"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"},
+		"duration":   {"requested"}, "justification": {"OPS-9"}})
+	require.Equal(t, http.StatusOK, code, page)
+	id := strings.TrimPrefix(u.Path, "/r/")
+
+	page = mustGet(t, e, dana, "/r/"+id)
+	assert.Contains(t, page, "can't be ended early", "approvers see it before voting")
+	code, _, _ = e.post(dana, "/r/"+id+"/vote", url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"}, "choice": {"approve"},
+		"duration": {"requested"}})
+	require.Equal(t, http.StatusOK, code)
+
+	task, err := e.st.ClaimTask(ctx, x.ID, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.NoError(t, e.st.FailTask(ctx, x.ID, task.LeaseID, workflow.Failure{Reason: "CA key unreadable"}))
+	page = mustGet(t, e, erin, "/r/"+id)
+	assert.Contains(t, page, "CA key unreadable")
+	assert.Contains(t, page, "/retry-grant")
+	code, _, _ = e.post(erin, "/r/"+id+"/retry-grant", url.Values{"csrf": {csrfOf(t, page)}})
+	require.Equal(t, http.StatusOK, code)
+
+	task, err = e.st.ClaimTask(ctx, x.ID, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, e.st.CompleteTask(ctx, x.ID, task.LeaseID, workflow.Outcome{Details: "serial 1"}))
+	page = mustGet(t, e, erin, "/r/"+id)
+	assert.Contains(t, page, "serial 1")
+	assert.Contains(t, page, "I'm done")
+	assert.NotContains(t, mustGet(t, e, dana, "/r/"+id), "I'm done", "only for the requester")
+
+	code, page, _ = e.post(erin, "/r/"+id+"/done", url.Values{"csrf": {csrfOf(t, page)}})
+	require.Equal(t, http.StatusOK, code)
+	assert.Contains(t, page, "revoking")
+
+	// Executors page: admins only.
+	code, _, _ = e.get(erin, "/executors")
+	assert.Equal(t, http.StatusNotFound, code)
+	require.NoError(t, e.st.GrantRole(ctx, store.AdminCLI, mustActor(t, e, "dana"), store.RoleAdmin))
+	page = mustGet(t, e, dana, "/executors")
+	assert.Contains(t, page, "zone-a")
+	assert.Contains(t, page, "prod-ssh")
+	code, page, _ = e.post(dana, "/executors/"+x.ID, url.Values{"csrf": {csrfOf(t, page)}, "verb": {"groups"},
+		"groups": {"prod, staging"}})
+	require.Equal(t, http.StatusOK, code)
+	assert.Contains(t, page, "prod, staging")
+}
+
+func mustActor(t *testing.T, e *uienv, name string) string {
+	a, err := e.st.ActorByName(context.Background(), name)
+	require.NoError(t, err)
+	return a.ID
 }

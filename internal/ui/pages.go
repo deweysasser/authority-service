@@ -43,6 +43,8 @@ func (u *UI) mountPages(mux *http.ServeMux, page func(handler) http.Handler) {
 	mux.Handle("POST /actors/{id}/role", page(u.handleActorRole))
 	mux.Handle("GET /audit", page(u.handleAudit))
 	mux.Handle("GET /dashboard", page(u.handleDashboard))
+	mux.Handle("GET /executors", page(u.handleExecutors))
+	mux.Handle("POST /executors/{id}", page(u.handleExecutorVerb))
 }
 
 // back redirects to a page after a change, with an optional notice.
@@ -563,4 +565,47 @@ func (u *UI) handleDashboard(w http.ResponseWriter, r *http.Request, rc *reqCtx)
 	u.render(w, r, rc, "dashboard", "Dashboard", map[string]any{"S": st,
 		"Oldest": formatDuration(time.Duration(st.OldestPendingSec) * time.Second)})
 	return nil
+}
+
+// ---- Executors and workflows (admin) ----
+
+func (u *UI) handleExecutors(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
+	if err := u.requireRole(rc, store.RoleAdmin); err != nil {
+		return err
+	}
+	es, err := u.st.Executors(r.Context())
+	if err != nil {
+		return err
+	}
+	is, err := u.st.Instances(r.Context())
+	if err != nil {
+		return err
+	}
+	alarms, err := u.st.GrantAlarms(r.Context())
+	if err != nil {
+		return err
+	}
+	u.render(w, r, rc, "executors", "Executors", map[string]any{"Executors": es, "Instances": is, "Alarms": alarms,
+		"Notice": notice(r)})
+	return nil
+}
+
+func (u *UI) handleExecutorVerb(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
+	if err := u.requireRole(rc, store.RoleAdmin); err != nil {
+		return err
+	}
+	var groups []string
+	if r.PostFormValue("groups") != "" || r.PostFormValue("verb") == "groups" {
+		groups = []string{}
+		for _, g := range strings.FieldsFunc(r.PostFormValue("groups"), func(c rune) bool { return c == ',' || c == ' ' }) {
+			groups = append(groups, g)
+		}
+	}
+	if _, err := u.st.SetExecutor(r.Context(), rc.P.By(), r.PathValue("id"), r.PostFormValue("verb"), groups); err != nil {
+		if isUserError(err) {
+			return back(w, r, "/executors", err.Error())
+		}
+		return err
+	}
+	return back(w, r, "/executors", "Done.")
 }

@@ -765,3 +765,35 @@ func (s *Store) grantGauges(ctx context.Context, q Querier, st *Stats) error {
 	}
 	return rows.Err()
 }
+
+// GrantAlarm is a grant needing attention (failed or revoke_failed).
+type GrantAlarm struct {
+	RequestID string    `json:"request_id"`
+	Title     string    `json:"title"`
+	Instance  string    `json:"instance"`
+	State     string    `json:"state"`
+	LastError string    `json:"last_error"`
+	Updated   time.Time `json:"updated_at"`
+}
+
+// GrantAlarms lists grants in failed or revoke_failed, revoke_failed first.
+func (s *Store) GrantAlarms(ctx context.Context) ([]GrantAlarm, error) {
+	rows, err := s.r.QueryContext(ctx, `SELECT g.request_id, r.title, i.name, g.state, g.last_error, g.updated_at
+		FROM grants g JOIN requests r ON r.id = g.request_id JOIN workflow_instances i ON i.id = g.instance_id
+		WHERE g.state IN ('failed', 'revoke_failed') ORDER BY g.state = 'failed', g.updated_at LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GrantAlarm
+	for rows.Next() {
+		var a GrantAlarm
+		var upd int64
+		if err := rows.Scan(&a.RequestID, &a.Title, &a.Instance, &a.State, &a.LastError, &upd); err != nil {
+			return nil, err
+		}
+		a.Updated = fromMS(upd)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}

@@ -15,8 +15,7 @@ groups:
         annotations:
           summary: "approval server is not being scraped"
 
-      # SPEC-ONLY (§12, workflows/executors not implemented yet). A grant
-      # that cannot be revoked outlives its approval.
+      # A grant that cannot be revoked outlives its approval.
       - alert: ApprovalGrantRevokeFailed
         expr: approval_grants_revoke_failed > 0
         labels:
@@ -24,6 +23,14 @@ groups:
         annotations:
           summary: "{{ $value }} grant(s) are failing to revoke"
           description: "Access is outliving its approval. Check the executor for the instance."
+
+      - alert: ApprovalExecutorSilent
+        expr: max by (executor) (approval_executor_last_seen_seconds) > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: "executor {{ $labels.executor }} has not polled for 5 minutes"
+          description: "Its grants are only protected by native expiry and its own deadline timers."
 
       # Outbox rows that exhausted retries (permanent error or older than
       # 24h). Gauge from the database: it does not reset on restart.

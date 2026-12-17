@@ -242,7 +242,11 @@ type requestPage struct {
 	StepUp    time.Duration // the sign-in age voting needs (0: none)
 	StaleAuth bool          // voting will ask for a fresh sign-in
 	Now       time.Time
-	Grant     any
+	Grant     *store.Grant
+	Workflow  *store.Instance // the instance behind a workflow-backed request
+	Requester bool            // the viewer filed this case
+	Admin     bool
+	CSRF      string
 	ShowCode  bool
 	Error     string
 }
@@ -273,7 +277,15 @@ func (u *UI) loadPage(r *http.Request, rc *reqCtx, form *voteForm) (*requestPage
 		pg.StepUp = age
 		pg.StaleAuth = pg.Now.Sub(rc.Sess.AuthTime) > age
 	}
-	pg.Grant = u.srv.Doc(r.Context(), req).Grant
+	if in, ok, err := u.st.InstanceForRequest(r.Context(), req.ID); err == nil && ok {
+		pg.Workflow = &in
+		if g, err := u.st.GrantFor(r.Context(), req.ID); err == nil {
+			pg.Grant = &g
+		}
+	}
+	pg.Requester = req.RequestedBy != nil && req.RequestedBy.ID == rc.P.ID
+	pg.Admin = rc.has(store.RoleAdmin)
+	pg.CSRF = rc.CSRF
 	return pg, nil
 }
 
@@ -371,6 +383,27 @@ func (u *UI) handleEscalate(w http.ResponseWriter, r *http.Request, rc *reqCtx) 
 	}
 	u.srv.Wake("req:" + req.ID)
 	http.Redirect(w, r, "/r/"+req.ID, http.StatusSeeOther)
+	return nil
+}
+
+// handleDone relinquishes the requester's grant ("I'm done").
+func (u *UI) handleDone(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
+	req, err := u.st.Relinquish(r.Context(), rc.P, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	u.srv.Wake("req:" + req.ID)
+	http.Redirect(w, r, "/r/"+req.ID, http.StatusSeeOther)
+	return nil
+}
+
+// handleRetryGrant re-queues a failed grant.
+func (u *UI) handleRetryGrant(w http.ResponseWriter, r *http.Request, rc *reqCtx) error {
+	id := r.PathValue("id")
+	if err := u.st.RetryGrant(r.Context(), rc.P, rc.has(store.RoleAdmin), id); err != nil {
+		return err
+	}
+	http.Redirect(w, r, "/r/"+id, http.StatusSeeOther)
 	return nil
 }
 

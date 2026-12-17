@@ -22,6 +22,7 @@
     <a href="/clients"{{if eq .Active "clients"}} aria-current="page"{{end}}>Clients</a>
     <a href="/notifications"{{if eq .Active "notifications"}} aria-current="page"{{end}}>Notifications</a>
     {{- if .Nav.ActorAdmin}}<a href="/actors"{{if eq .Active "actors"}} aria-current="page"{{end}}>Actors</a>{{end}}
+    {{- if .Nav.Admin}}<a href="/executors"{{if eq .Active "executors"}} aria-current="page"{{end}}>Executors</a>{{end}}
     {{- if .Nav.ViewAll}}<a href="/dashboard"{{if eq .Active "dashboard"}} aria-current="page"{{end}}>Dashboard</a><a href="/audit"{{if eq .Active "audit"}} aria-current="page"{{end}}>Audit</a>{{end}}
   </nav>
   <div class="who">
