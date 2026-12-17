@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -134,5 +135,18 @@ func TestEndToEnd(t *testing.T) {
 		var apiErr *client.Error
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, 401, apiErr.Status)
+	})
+
+	t.Run("channels", func(t *testing.T) {
+		id := strings.TrimSpace(must(t, "channels", "add", "signal", "+15551112222", "--server", base, "--token", atok,
+			"--quiet-start", "22:00", "--quiet-end", "07:00", "--tz", "Europe/Berlin"))
+		out := must(t, "channels", "--server", base, "--token", atok)
+		assert.Contains(t, out, id)
+		assert.Contains(t, out, "unverified")
+		assert.Contains(t, out, "quiet 22:00-07:00 Europe/Berlin")
+		_, _, err := cli(t, "channels", "verify", id, "000000", "--server", base, "--token", atok)
+		assert.Error(t, err)
+		must(t, "channels", "rm", id, "--server", base, "--token", atok)
+		assert.NotContains(t, must(t, "channels", "--server", base, "--token", atok), id)
 	})
 }

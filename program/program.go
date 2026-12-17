@@ -40,6 +40,8 @@ type Options struct {
 	Escalate    EscalateCmd    `cmd:"" help:"Hand a delegated seat back up the chain"`
 	Delegations DelegationsCmd `cmd:"" help:"List or revoke delegations"`
 	Standing    StandingCmd    `cmd:"" help:"Manage standing requests"`
+	Channels    ChannelsCmd    `cmd:"" help:"Manage my notification channels"`
+	Callbacks   CallbacksCmd   `cmd:"" help:"Show or set a client's callback allowlist (client owner)"`
 }
 
 // Parse calls the CLI parsing routines
