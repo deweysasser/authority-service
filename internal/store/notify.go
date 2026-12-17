@@ -189,6 +189,14 @@ func (s *Store) CreateChannel(ctx context.Context, actorID string, in ChannelInp
 		if n >= MaxChannels {
 			return invalid("at most %d channels", MaxChannels)
 		}
+		var recent int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM audit WHERE action = 'channel.create' AND actor_id = ? AND at > ?`,
+			actorID, toMS(s.now().Add(-24*time.Hour))).Scan(&recent); err != nil {
+			return err
+		}
+		if recent >= MaxChannelsPerDay {
+			return invalid("too many channels added today; try again tomorrow")
+		}
 		var email string
 		var emailVerified bool
 		if err := tx.QueryRowContext(ctx, `SELECT email, email_verified FROM actors WHERE id = ?`, actorID).
@@ -240,13 +248,23 @@ func (s *Store) startVerification(ctx context.Context, tx *sql.Tx, id, kind stri
 		code = auth.RandomString(24)
 	}
 	now := s.now()
-	if _, err := tx.ExecContext(ctx, `UPDATE channels SET verify_hash = ?, verify_expires = ?, verify_tries = 0 WHERE id = ?`,
-		auth.HashToken(code), toMS(now.Add(ttl)), id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE channels SET verify_hash = ?, verify_expires = ?, verify_sends = verify_sends + 1,
+		verify_sent_at = ? WHERE id = ?`, auth.HashToken(code), toMS(now.Add(ttl)), toMS(now), id); err != nil {
 		return err
 	}
 	body, _ := json.Marshal(Notice{Event: NVerify, ChannelID: id, Code: code})
 	return s.enqueue(ctx, tx, outboxRow{event: NVerify, target: "verify", channelID: id, priority: "high", urgent: true, body: body})
 }
+
+// Verification limits: wrong guesses per channel (ever), codes sent per
+// channel and the wait between them, and channels created per actor per
+// day. Together they cap guesses far below a six-digit code's space.
+const (
+	MaxVerifyTries    = 10
+	MaxVerifySends    = 5
+	VerifyResendAfter = time.Minute
+	MaxChannelsPerDay = 10
+)
 
 // ResendVerification starts verification again (a new code).
 func (s *Store) ResendVerification(ctx context.Context, actorID, id string) error {
@@ -258,12 +276,21 @@ func (s *Store) ResendVerification(ctx context.Context, actorID, id string) erro
 		if c.Verified {
 			return invalid("already verified")
 		}
+		var sends, tries int
+		var sentAt sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT verify_sends, verify_tries, verify_sent_at FROM channels WHERE id = ?`, id).
+			Scan(&sends, &tries, &sentAt); err != nil {
+			return err
+		}
+		if sends >= MaxVerifySends || tries >= MaxVerifyTries {
+			return invalid("too many verification attempts; delete the channel and add it again later")
+		}
+		if sentAt.Valid && s.now().Sub(fromMS(sentAt.Int64)) < VerifyResendAfter {
+			return invalid("wait a minute before asking for another code")
+		}
 		return s.startVerification(ctx, tx, id, c.Kind)
 	})
 }
-
-// MaxVerifyTries bounds guesses at a verification code.
-const MaxVerifyTries = 5
 
 // VerifyChannel checks a verification code from the channel's owner.
 func (s *Store) VerifyChannel(ctx context.Context, actorID, id, code string) error {

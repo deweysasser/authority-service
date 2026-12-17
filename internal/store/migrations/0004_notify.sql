@@ -19,7 +19,9 @@ CREATE TABLE channels (
     verified_at     INTEGER,
     verify_hash     TEXT,               -- sha256 of the pending verification code
     verify_expires  INTEGER,
-    verify_tries    INTEGER NOT NULL DEFAULT 0,
+    verify_tries    INTEGER NOT NULL DEFAULT 0, -- wrong guesses, never reset
+    verify_sends    INTEGER NOT NULL DEFAULT 0,
+    verify_sent_at  INTEGER,
     enabled         INTEGER NOT NULL DEFAULT 1,
     min_priority    TEXT NOT NULL DEFAULT 'low' CHECK (min_priority IN ('low', 'normal', 'high')),
     include_summary INTEGER NOT NULL DEFAULT 1,

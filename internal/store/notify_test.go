@@ -84,12 +84,19 @@ func TestChannelVerification(t *testing.T) {
 	assert.ErrorIs(t, f.s.VerifyChannel(ctx, f.bob.ID, c.ID, n.Code), ErrInvalid, "too many tries locks the code")
 	assert.ErrorIs(t, f.s.VerifyChannel(ctx, f.alice.ID, c.ID, n.Code), ErrNotFound, "not alice's channel")
 
+	assert.ErrorIs(t, f.s.ResendVerification(ctx, f.bob.ID, c.ID), ErrInvalid, "tries are never reset")
+
+	c, _, err = f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234568"})
+	require.NoError(t, err)
+	drain(t, f)
+	assert.ErrorIs(t, f.s.ResendVerification(ctx, f.bob.ID, c.ID), ErrInvalid, "cooldown")
+	f.clk.Add(VerifyResendAfter)
 	require.NoError(t, f.s.ResendVerification(ctx, f.bob.ID, c.ID))
 	require.NoError(t, json.Unmarshal(drain(t, f)[0].Body, &n))
 	require.NoError(t, f.s.VerifyChannel(ctx, f.bob.ID, c.ID, n.Code))
 	cs, err := f.s.Channels(ctx, f.bob.ID)
 	require.NoError(t, err)
-	assert.True(t, cs[0].Verified)
+	assert.True(t, cs[1].Verified)
 }
 
 func TestEmailAutoVerified(t *testing.T) {
