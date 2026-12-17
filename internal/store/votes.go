@@ -1,0 +1,318 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/deweysasser/approval-service/internal/result"
+	"github.com/deweysasser/approval-service/internal/scope"
+)
+
+// VoteInput is one vote or vote change (spec §6.2).
+type VoteInput struct {
+	RequestID string
+	ActorID   string
+	Approve   bool
+	Scope     scope.Values   // approvals: narrowed scope; missing fields keep the requested value
+	Duration  *time.Duration // approvals: nil means the requested duration
+	EndNow    bool           // approvals: valid_until = now (ends an existing approval)
+	Note      string
+	// ExpectedRev is the seat's current vote_rev (0 if it hasn't voted). A
+	// mismatch means someone else changed the seat's vote: ErrVoteConflict.
+	ExpectedRev int
+}
+
+// Vote records a seat's vote and recomputes the result, in one transaction.
+// The caller must be the seat's assignee or a human in the seat's chain;
+// anyone else gets ErrNotFound.
+func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
+	if len(in.Note) > MaxNoteLen {
+		return Request{}, invalid("note is limited to %d characters", MaxNoteLen)
+	}
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		now := s.now()
+		req, err := loadRequest(ctx, tx, in.RequestID)
+		if err != nil {
+			return err
+		}
+		actor, err := actorKind(ctx, tx, in.ActorID)
+		if err != nil {
+			return ErrNotFound
+		}
+		seat := seatFor(&req, in.ActorID)
+		if seat == nil {
+			return ErrNotFound
+		}
+		switch req.State {
+		case ReqPending, ReqApproved, ReqRejected:
+		default:
+			return fmt.Errorf("%w: request is %s", ErrClosed, req.State)
+		}
+		cur := seat.Vote
+		curRev := 0
+		if cur != nil {
+			curRev = cur.VoteRev
+		}
+		if in.ExpectedRev != curRev {
+			return fmt.Errorf("%w: seat %d is at vote_rev %d", ErrVoteConflict, seat.Seat, curRev)
+		}
+		// An agent may change only its own vote, never a human's.
+		if cur != nil && actor == "agent" && cur.By.ID != in.ActorID {
+			return fmt.Errorf("%w: an agent may change only its own vote", ErrForbidden)
+		}
+
+		var granted scope.Values
+		var until *time.Time
+		if in.Approve {
+			switch {
+			case in.EndNow:
+				if cur == nil || cur.Choice != "approve" {
+					return invalid("end-now applies to an existing approval")
+				}
+				granted = cur.Scope
+				until = &now
+			default:
+				if granted, err = req.Scope.Grant(in.Scope); err != nil {
+					return err
+				}
+				d, err := req.Duration.Grant(in.Duration)
+				if err != nil {
+					return err
+				}
+				if d != nil {
+					t := now.Add(*d)
+					until = &t
+				}
+			}
+		} else if len(in.Scope) > 0 || in.Duration != nil || in.EndNow {
+			return invalid("a reject takes no scope or duration")
+		}
+
+		var scopeJSON sql.NullString
+		if in.Approve {
+			b, _ := json.Marshal(granted)
+			scopeJSON = sql.NullString{String: string(b), Valid: true}
+		}
+		chain, _ := json.Marshal(seat.chainIDs)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO votes (request_id, seat_no, vote_rev, approve, scope, valid_until, note, actor_id, chain, at)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			req.ID, seat.Seat, curRev+1, in.Approve, scopeJSON, nullMS(until), in.Note, in.ActorID, string(chain),
+			toMS(now)); err != nil {
+			return err
+		}
+		choice := "reject"
+		if in.Approve {
+			choice = "approve"
+		}
+		detail := map[string]any{"seat": seat.Seat, "choice": choice, "vote_rev": curRev + 1}
+		if until != nil {
+			detail["valid_until"] = until.Format(time.RFC3339)
+		}
+		if in.EndNow {
+			detail["end_now"] = true
+		}
+		if cur != nil {
+			detail["previous"] = cur.Choice
+		}
+		if err := s.audit(ctx, tx, By{Kind: actor, ID: in.ActorID}, "request.vote", "request", req.ID, detail); err != nil {
+			return err
+		}
+		return s.recompute(ctx, tx, req.ID, now)
+	})
+	if err != nil {
+		return Request{}, err
+	}
+	return s.Request(ctx, in.RequestID)
+}
+
+func actorKind(ctx context.Context, tx *sql.Tx, id string) (string, error) {
+	var kind, state string
+	if err := tx.QueryRowContext(ctx, `SELECT kind, state FROM actors WHERE id = ?`, id).Scan(&kind, &state); err != nil {
+		return "", err
+	}
+	if state != StateActive {
+		return "", ErrNotFound
+	}
+	return kind, nil
+}
+
+// seatFor returns the seat the actor may vote: the one it is assigned, or
+// one whose chain it is in (a human up the chain).
+func seatFor(r *Request, actorID string) *Seat {
+	for i := range r.Seats {
+		if r.Seats[i].Assignee.ID == actorID {
+			return &r.Seats[i]
+		}
+	}
+	for i := range r.Seats {
+		for _, c := range r.Seats[i].Chain {
+			if c.ID == actorID && c.Kind == "human" {
+				return &r.Seats[i]
+			}
+		}
+	}
+	return nil
+}
+
+// recompute runs the result function on the request's current votes and
+// records a new result revision if anything changed (spec §4.6).
+func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
+	req, err := loadRequest(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	in := result.Input{
+		Seats: len(req.Seats), Quorum: req.Quorum, Veto: req.Veto, MinHuman: req.MinHumanApprovals,
+		Schema: req.Scope, Now: now, Current: result.Result{Status: result.Pending},
+	}
+	if req.Result != nil {
+		in.Current = result.Result{
+			Status: result.Status(req.Result.Status), Scope: req.Result.Scope,
+			ValidUntil: req.Result.ValidUntil, Reason: req.Result.Reason,
+		}
+	}
+	for _, st := range req.Seats {
+		if st.Vote == nil {
+			continue
+		}
+		in.Votes = append(in.Votes, result.Vote{
+			Seat: st.Seat, Approve: st.Vote.Choice == "approve", Human: st.Vote.By.Kind == "human",
+			Scope: st.Vote.Scope, ValidUntil: st.Vote.ValidUntil,
+		})
+	}
+	out := result.Compute(in)
+	if out.Status == result.Pending || sameResult(in.Current, out) {
+		return nil
+	}
+
+	rev := req.Revision + 1
+	var scopeJSON sql.NullString
+	if out.Scope != nil {
+		b, _ := json.Marshal(out.Scope)
+		scopeJSON = sql.NullString{String: string(b), Valid: true}
+	}
+	tally, _ := json.Marshal(req.Tally)
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO result_revisions (request_id, revision, status, scope, valid_until, reason, tally, at)
+		VALUES (?,?,?,?,?,?,?,?)`,
+		id, rev, string(out.Status), scopeJSON, nullMS(out.ValidUntil), out.Reason, string(tally), toMS(now)); err != nil {
+		return err
+	}
+
+	state := req.State
+	switch {
+	case out.Status == result.Lapsed:
+		state = ReqLapsed
+	case req.State != ReqClosed:
+		state = string(out.Status)
+	}
+	var validUntil sql.NullInt64
+	if out.Status == result.Approved {
+		validUntil = nullMS(out.ValidUntil)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE requests SET state = ?, revision = ?, result_valid_until = ?, resolved_at = COALESCE(resolved_at, ?)
+		WHERE id = ?`, state, rev, validUntil, toMS(now), id); err != nil {
+		return err
+	}
+	detail := map[string]any{"status": string(out.Status), "reason": out.Reason, "revision": rev,
+		"approve": req.Tally.Approve, "reject": req.Tally.Reject}
+	if out.ValidUntil != nil {
+		detail["valid_until"] = out.ValidUntil.Format(time.RFC3339)
+	}
+	if err := s.audit(ctx, tx, System, "request.result", "request", id, detail); err != nil {
+		return err
+	}
+	// revisable: false closes the request together with its first result.
+	if !req.Revisable && req.State == ReqPending && out.Status != result.Lapsed {
+		return s.closeTx(ctx, tx, System, id, nil, "")
+	}
+	return nil
+}
+
+func sameResult(a, b result.Result) bool {
+	if a.Status != b.Status || a.Reason != b.Reason {
+		return false
+	}
+	if (a.ValidUntil == nil) != (b.ValidUntil == nil) || (a.ValidUntil != nil && !a.ValidUntil.Equal(*b.ValidUntil)) {
+		return false
+	}
+	if len(a.Scope) != len(b.Scope) {
+		return false
+	}
+	for k, v := range a.Scope {
+		if !bytes.Equal(v, b.Scope[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// RunTimers expires pending requests past expires_at and recomputes
+// approvals whose validity has run out. It returns the ids it changed.
+func (s *Store) RunTimers(ctx context.Context) ([]string, error) {
+	now := s.now()
+	var changed []string
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id FROM requests WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?`, toMS(now))
+		if err != nil {
+			return err
+		}
+		expired, err := scanIDs(rows)
+		if err != nil {
+			return err
+		}
+		for _, id := range expired {
+			if _, err := tx.ExecContext(ctx, `UPDATE requests SET state = ?, closed_at = ? WHERE id = ?`,
+				ReqExpired, toMS(now), id); err != nil {
+				return err
+			}
+			if err := s.audit(ctx, tx, System, "request.expire", "request", id, nil); err != nil {
+				return err
+			}
+		}
+		changed = append(changed, expired...)
+
+		rows, err = tx.QueryContext(ctx, `
+			SELECT id FROM requests WHERE state IN ('approved', 'closed')
+			  AND result_valid_until IS NOT NULL AND result_valid_until <= ?`, toMS(now))
+		if err != nil {
+			return err
+		}
+		due, err := scanIDs(rows)
+		if err != nil {
+			return err
+		}
+		for _, id := range due {
+			if err := s.recompute(ctx, tx, id, now); err != nil {
+				return err
+			}
+		}
+		changed = append(changed, due...)
+		return nil
+	})
+	return changed, err
+}
+
+func scanIDs(rows *sql.Rows) ([]string, error) {
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// IsWidened reports whether err is a scope or duration narrowing failure.
+func IsWidened(err error) bool { return errors.Is(err, scope.ErrWidened) }
