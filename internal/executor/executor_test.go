@@ -266,3 +266,35 @@ func TestFailedGrantKeepsLocalDeadline(t *testing.T) {
 	_, ok = e.ex.State().Get(g.ID)
 	assert.False(t, ok, "revoked at the deadline and forgotten")
 }
+
+// TestFailedUpdateKeepsInstalled: an update that fails keeps the earlier
+// install on record locally, so the deadline revoke still knows it.
+func TestFailedUpdateKeepsInstalled(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	e := newEnv(t, time.Hour)
+	ctx := context.Background()
+	id := e.request(t, 20*time.Minute)
+	e.step(t)
+	g, err := e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, workflow.StateActive, g.State)
+	before, ok := e.ex.State().Get(g.ID)
+	require.True(t, ok)
+	require.NotEmpty(t, before.Installed)
+
+	// A new revision (a shorter validity) needs an update; the edit fails.
+	require.NoError(t, os.Chmod(filepath.Dir(e.keys), 0o500))
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(e.keys), 0o700) })
+	shorter := 10 * time.Minute
+	_, err = e.st.Vote(ctx, store.VoteInput{RequestID: id, ActorID: e.alice.ID, Approve: true, ExpectedRev: 1, Duration: &shorter})
+	require.NoError(t, err)
+	e.step(t)
+	g, err = e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+	require.NotEmpty(t, g.LastError, "the update really failed")
+	after, ok := e.ex.State().Get(g.ID)
+	require.True(t, ok)
+	assert.JSONEq(t, string(before.Installed), string(after.Installed), "the earlier install stays on record")
+}

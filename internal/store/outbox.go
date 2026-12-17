@@ -168,12 +168,38 @@ func (s *Store) PruneOutbox(ctx context.Context, age time.Duration) error {
 	})
 }
 
-// OutboxStats counts pending and failed rows (for metrics).
-func (s *Store) OutboxStats(ctx context.Context) (pending, failed int, err error) {
-	err = s.r.QueryRowContext(ctx, `SELECT
+// OutboxStat is the outbox's health: rows waiting, rows given up on, and
+// how long the most overdue waiting row has been due (0 if none). Overdue
+// counts from when a row became due, not when it was written, so rows in
+// backoff or deferred to after quiet hours don't look stuck.
+type OutboxStat struct {
+	Pending, Failed int
+	Overdue         time.Duration
+}
+
+// OutboxStats reads the outbox's health (metrics, /readyz).
+func (s *Store) OutboxStats(ctx context.Context) (OutboxStat, error) {
+	return outboxStats(ctx, s.r, s.now())
+}
+
+// OutboxStatsQ is OutboxStats on a given querier (the stats snapshot).
+func OutboxStatsQ(ctx context.Context, q Querier, now time.Time) (OutboxStat, error) {
+	return outboxStats(ctx, q, now)
+}
+
+func outboxStats(ctx context.Context, q Querier, now time.Time) (OutboxStat, error) {
+	var st OutboxStat
+	var due sql.NullInt64
+	n := toMS(now)
+	err := q.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN done_at IS NULL AND failed_at IS NULL THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN failed_at IS NOT NULL THEN 1 ELSE 0 END), 0) FROM outbox`).Scan(&pending, &failed)
-	return
+		COALESCE(SUM(CASE WHEN failed_at IS NOT NULL THEN 1 ELSE 0 END), 0),
+		min(CASE WHEN done_at IS NULL AND failed_at IS NULL AND next_at <= ? THEN next_at END)
+		FROM outbox`, n).Scan(&st.Pending, &st.Failed, &due)
+	if due.Valid {
+		st.Overdue = time.Duration(n-due.Int64) * time.Millisecond
+	}
+	return st, err
 }
 
 func truncate(s string, n int) string {
@@ -255,7 +281,9 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 			}
 			list = append(list, due{req: id, kind: fmt.Sprintf("lapsing-%d", vu), lapsing: true})
 		}
-		rows.Close()
+		if err := closeRows(rows); err != nil {
+			return err
+		}
 		for _, d := range list {
 			res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO reminders (request_id, seat, kind, at) VALUES (?,?,?,?)`,
 				d.req, d.seat, d.kind, toMS(now))
@@ -277,19 +305,4 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 		return nil
 	})
 	return n, err
-}
-
-// OutboxOldestDue returns how long the oldest due, undelivered row has
-// waited (0 if none): a stuck dispatcher shows here first.
-func (s *Store) OutboxOldestDue(ctx context.Context) (time.Duration, error) {
-	var oldest sql.NullInt64
-	now := toMS(s.now())
-	if err := s.r.QueryRowContext(ctx, `SELECT min(created_at) FROM outbox
-		WHERE done_at IS NULL AND failed_at IS NULL AND next_at <= ?`, now).Scan(&oldest); err != nil {
-		return 0, err
-	}
-	if !oldest.Valid {
-		return 0, nil
-	}
-	return time.Duration(now-oldest.Int64) * time.Millisecond, nil
 }

@@ -65,25 +65,13 @@ func New(cfg Config) *Dispatcher {
 	d := &Dispatcher{cfg: cfg, st: cfg.Store, hc: cfg.Guard.Client(), wake: make(chan struct{}, 1)}
 	cfg.Store.AddListener(func([]store.Event) { d.Wake() })
 	cfg.Store.AddStats(func(ctx context.Context, q store.Querier, s *store.Stats) error {
-		var pending, failed int
-		if err := q.QueryRowContext(ctx, `SELECT
-			COALESCE(SUM(CASE WHEN done_at IS NULL AND failed_at IS NULL THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN failed_at IS NOT NULL THEN 1 ELSE 0 END), 0) FROM outbox`).Scan(&pending, &failed); err != nil {
+		st, err := store.OutboxStatsQ(ctx, q, cfg.Now())
+		if err != nil {
 			return err
 		}
-		s.Extra["approval_outbox_pending"] = float64(pending)
-		s.Extra["approval_outbox_backlog"] = float64(pending)
-		s.Extra["approval_outbox_failed"] = float64(failed)
-		var oldest sql.NullInt64
-		now := cfg.Now().UnixMilli()
-		if err := q.QueryRowContext(ctx, `SELECT min(created_at) FROM outbox
-			WHERE done_at IS NULL AND failed_at IS NULL AND next_at <= ?`, now).Scan(&oldest); err != nil {
-			return err
-		}
-		s.Extra["approval_outbox_oldest_seconds"] = 0
-		if oldest.Valid {
-			s.Extra["approval_outbox_oldest_seconds"] = float64(now-oldest.Int64) / 1000
-		}
+		s.Extra["approval_outbox_pending"] = float64(st.Pending)
+		s.Extra["approval_outbox_failed"] = float64(st.Failed)
+		s.Extra["approval_outbox_overdue_seconds"] = st.Overdue.Seconds()
 		return nil
 	})
 	return d
@@ -284,8 +272,11 @@ func (d *Dispatcher) post(ctx context.Context, url, secret, eventID string, body
 
 func (d *Dispatcher) callback(ctx context.Context, it store.OutboxItem) error {
 	tgt, err := d.st.CallbackFor(ctx, it.RequestID)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrCallbackNotAllowed) || errors.Is(err, sql.ErrNoRows) {
 		return permanent(err)
+	}
+	if err != nil {
+		return err // busy database, shutdown: try again
 	}
 	var cb store.CallbackBody
 	if err := json.Unmarshal(it.Body, &cb); err != nil {

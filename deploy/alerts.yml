@@ -78,6 +78,24 @@ groups:
         annotations:
           summary: "{{ $value }} outbox rows waiting for delivery"
 
+      - alert: ApprovalOutboxStuck
+        expr: approval_outbox_overdue_seconds > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A due notification has waited {{ $value | humanizeDuration }}"
+          description: "The dispatcher isn't delivering. Check notify.* log events, SMTP/Signal, and the server's health."
+
+      - alert: ApprovalIdPUnreachable
+        expr: approval_oidc_discovery_up == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The OIDC issuer's discovery document is unreachable"
+          description: "Nobody can sign in or vote until the IdP is back. Executors and revokes are unaffected."
+
       - alert: ApprovalRequestStale
         expr: approval_requests_oldest_pending_seconds > 24 * 3600
         for: 10m

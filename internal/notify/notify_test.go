@@ -332,7 +332,8 @@ func TestQuietHoursAndGiveUp(t *testing.T) {
 		e.clk.Add(time.Hour)
 		e.run()
 	}
-	_, failed, err := e.st.OutboxStats(ctx)
+	ost, err := e.st.OutboxStats(ctx)
+	failed := ost.Failed
 	require.NoError(t, err)
 	assert.Equal(t, 1, failed, "gave up after 24h")
 }
@@ -385,7 +386,8 @@ func TestBlockedCallbackFailsFast(t *testing.T) {
 	_, err = e.st.Vote(ctx, store.VoteInput{RequestID: req.ID, ActorID: e.bob.ID, Approve: true})
 	require.NoError(t, err)
 	e.run()
-	_, failed, _ := e.st.OutboxStats(ctx)
+	ost, _ := e.st.OutboxStats(ctx)
+	failed := ost.Failed
 	assert.Equal(t, 1, failed, "a private address is a permanent failure")
 	assert.Empty(t, e.hook.bodies)
 }

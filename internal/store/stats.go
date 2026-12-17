@@ -42,7 +42,9 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 			st.OldestPendingSec = age
 		}
 	}
-	_ = rows.Close()
+	if err := closeRows(rows); err != nil {
+		return st, err
+	}
 	rows, err = s.r.QueryContext(ctx, `SELECT kind, state, count(*) FROM actors GROUP BY kind, state`)
 	if err != nil {
 		return st, err
@@ -59,7 +61,9 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		}
 		st.Actors[k][state] = n
 	}
-	_ = rows.Close()
+	if err := closeRows(rows); err != nil {
+		return st, err
+	}
 	if err := s.r.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE state IN ('approved', 'rejected')`).
 		Scan(&st.Open); err != nil {
 		return st, err
@@ -78,7 +82,9 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		}
 		st.Resolved24h[k] = n
 	}
-	_ = rows.Close()
+	if err := closeRows(rows); err != nil {
+		return st, err
+	}
 	for _, p := range s.statsProviders {
 		if err := p(ctx, s.r, &st); err != nil {
 			return st, err

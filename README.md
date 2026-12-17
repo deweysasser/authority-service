@@ -281,8 +281,11 @@ Scope file for `ask` is a schema (`{"fields": [...]}`, spec §4.5); for
 | `--signal-account` | `APPROVAL_SIGNAL_ACCOUNT` | | Sending number (E.164) |
 | `--egress-allow-cidr` | `APPROVAL_EGRESS_ALLOW_CIDR` | | Non-public ranges callbacks/webhooks may reach (internal receivers) |
 
-Health: `GET /healthz` (liveness), `GET /readyz` (DB reachable, plus
-subsystem checks) on the main listener.
+Health: `GET /healthz` (liveness), `GET /readyz` (database writable) on the
+main listener. `/readyz` deliberately ignores the IdP and notification
+delivery, so an outage there never takes the executor endpoints (and revokes)
+out of rotation; watch `approval_oidc_discovery_up` and
+`approval_outbox_overdue_seconds` instead (alerts in `deploy/alerts.yml`).
 
 ## Notifications and callbacks
 

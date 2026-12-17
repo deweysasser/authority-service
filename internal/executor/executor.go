@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -199,9 +201,18 @@ func (e *Executor) handle(ctx context.Context, t workflow.Task) {
 	log := e.o.Log.With().Str("kind", t.Kind).Str("instance", t.Instance).Str("grant", t.GrantID).Logger()
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go e.heartbeat(tctx, t.LeaseID, log)
+	var lost atomic.Bool
+	go e.heartbeat(tctx, t.LeaseID, log, func() { lost.Store(true); cancel() })
 
 	out, err := e.run(tctx, t)
+	if lost.Load() {
+		// The server gave the task to someone else (we stalled past the
+		// lease). Whatever we did is not ours to report or undo here: the
+		// new holder runs it again, and reconcile and the local deadline
+		// take back anything stray.
+		log.Warn().Err(err).Msg("lease lost; task abandoned")
+		return
+	}
 	lease := "/lease/" + url.PathEscape(t.LeaseID)
 	if err != nil {
 		retry := !workflow.IsPermanent(err)
@@ -219,7 +230,9 @@ func (e *Executor) handle(ctx context.Context, t workflow.Task) {
 	log.Info().Msg("task done")
 }
 
-func (e *Executor) heartbeat(ctx context.Context, lease string, log zerolog.Logger) {
+// heartbeat extends the lease until ctx ends; if the server says the lease
+// is gone (410), it calls lost, which stops the task.
+func (e *Executor) heartbeat(ctx context.Context, lease string, log zerolog.Logger, lost func()) {
 	t := time.NewTicker(e.o.Heartbeat)
 	defer t.Stop()
 	for {
@@ -228,7 +241,13 @@ func (e *Executor) heartbeat(ctx context.Context, lease string, log zerolog.Logg
 			return
 		case <-t.C:
 		}
-		if err := e.o.API.Do(ctx, "POST", "/lease/"+url.PathEscape(lease)+"/heartbeat", nil, nil); err != nil && ctx.Err() == nil {
+		err := e.o.API.Do(ctx, "POST", "/lease/"+url.PathEscape(lease)+"/heartbeat", nil, nil)
+		var ce *client.Error
+		if errors.As(err, &ce) && ce.Status == http.StatusGone {
+			lost()
+			return
+		}
+		if err != nil && ctx.Err() == nil {
 			log.Warn().Err(err).Msg("heartbeat")
 		}
 	}
@@ -272,12 +291,16 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 	case workflow.KindGrant, workflow.KindUpdate:
 		// Record the deadline before touching anything: a grant that fails
 		// halfway (one host done, the next unreachable) is still revoked
-		// on this executor's clock if the server is gone. No Installed yet:
-		// an update may reach beyond what was installed before, and every
-		// type revokes without it (sshkeys sweeps every host, sshca and
-		// onecli use their ledgers).
+		// on this executor's clock if the server is gone. What was
+		// installed before is kept until the type reports anew (exec
+		// scripts revoke from it); anything a failed update reached beyond
+		// it is removed by reconcile (and sshkeys' expiry-time).
+		installed := t.Installed
+		if prev, known := e.state.Get(t.GrantID); known && len(installed) == 0 {
+			installed = prev.Installed
+		}
 		if err := e.state.Put(t.GrantID, LocalGrant{Instance: t.Instance, RequestID: t.RequestID,
-			ValidUntil: *t.ValidUntil}); err != nil {
+			ValidUntil: *t.ValidUntil, Installed: installed}); err != nil {
 			return workflow.Outcome{}, fmt.Errorf("saving state: %w", err)
 		}
 		var out workflow.Outcome

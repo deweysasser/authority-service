@@ -100,12 +100,12 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = ln.Close() }() // every early return; harmless after Serve
 	public := c.PublicURL
 	if public == "" {
 		public = "http://" + ln.Addr().String()
 	}
 	if c.RequireTLS && !strings.HasPrefix(public, "https://") {
-		_ = ln.Close()
 		return fmt.Errorf("--require-tls: the public URL %q is not https", public)
 	}
 	st.SetGrantPolicy(store.GrantPolicy{RetryLimit: c.GrantRetryLimit, RevokeAlert: c.RevokeAlertAfter})
@@ -132,11 +132,11 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		}
 	}
 	var oidcRef atomic.Pointer[auth.OIDC]
+	st.AddStats(oidcUp(&oidcRef))
 	metrics := obs.New(st)
 	srv := server.New(server.Config{Store: st, PublicURL: public, Logger: log.Logger, Metrics: metrics,
 		MaxAuthAge: c.VoteMaxAuthAge, PendingActorTTL: c.PendingActorTTL, AutoCloseAfter: c.AutoCloseAfter,
-		ResolvedRetention: c.ResolvedRetention, TrustProxy: c.TrustProxy, Version: Version, Guard: guard,
-		Ready: func(ctx context.Context) error { return readiness(ctx, st, &oidcRef) }})
+		ResolvedRetention: c.ResolvedRetention, TrustProxy: c.TrustProxy, Version: Version, Guard: guard})
 	ncfg := notify.Config{Store: st, PublicURL: public, Guard: guard, Metrics: metrics, Logger: log.Logger,
 		Doc: func(ctx context.Context, id string) (any, error) {
 			r, err := st.Request(ctx, id)
@@ -188,7 +188,8 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	// The loops finish their transaction before the store closes.
 	var loops sync.WaitGroup
 	defer loops.Wait() // runs after cancelLoops (defers are LIFO)
-	loopCtx, cancelLoops := context.WithCancel(ctx)
+	// The loops outlive the signal: they stop after HTTP has drained.
+	loopCtx, cancelLoops := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelLoops()
 	loops.Add(2)
 	go func() { defer loops.Done(); srv.RunTimers(loopCtx) }()
@@ -199,40 +200,39 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		c.ready(ln.Addr().String())
 	}
 
+	var errs []error
 	select {
-	case err := <-errc:
-		return err
+	case err := <-errc: // a listener failed: still shut the rest down
+		errs = append(errs, err)
 	case <-ctx.Done():
 	}
+	stop() // a second Ctrl-C now ends the process
 	shutdown, cancel := context.WithTimeout(context.Background(), server.MaxWait+5*time.Second)
 	defer cancel()
 	for _, s := range servers {
 		if err := s.Shutdown(shutdown); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	log.Info().Msg("server stopped")
-	return nil
+	return errors.Join(errs...)
 }
 
-// stuckOutboxAfter is how long a due notification may wait before /readyz
-// reports the dispatcher stuck.
-const stuckOutboxAfter = 15 * time.Minute
-
-// readiness is /readyz beyond a writable database: OIDC discovery
-// reachable, and the outbox moving (spec §12).
-func readiness(ctx context.Context, st *store.Store, o *atomic.Pointer[auth.OIDC]) error {
-	if p := o.Load(); p != nil {
-		if err := p.Healthy(ctx); err != nil {
-			return err
+// oidcUp reports approval_oidc_discovery_up: 1 while the IdP's discovery
+// document is reachable (checked at most every few minutes). It is a
+// metric, not part of /readyz: an IdP outage must not take the executor
+// endpoints (and with them revokes) out of rotation.
+func oidcUp(o *atomic.Pointer[auth.OIDC]) func(context.Context, store.Querier, *store.Stats) error {
+	return func(ctx context.Context, _ store.Querier, st *store.Stats) error {
+		p := o.Load()
+		if p == nil {
+			return nil
 		}
+		up := 0.0
+		if p.Healthy(ctx) == nil {
+			up = 1
+		}
+		st.Extra["approval_oidc_discovery_up"] = up
+		return nil
 	}
-	age, err := st.OutboxOldestDue(ctx)
-	if err != nil {
-		return err
-	}
-	if age > stuckOutboxAfter {
-		return fmt.Errorf("outbox stuck: oldest due notification waited %s", age.Round(time.Second))
-	}
-	return nil
 }
