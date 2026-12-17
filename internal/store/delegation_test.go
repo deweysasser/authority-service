@@ -310,3 +310,32 @@ func TestFreshAuthNeverRoutesToAgents(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "bob", r.Seats[1].Assignee.Name, "the seat stays with the human")
 }
+
+// TestRevokedDelegateLosesSeatOnResolvedRequest: an approved request stays
+// open to revision, and an unvoted seat there can still veto; revoking the
+// delegation takes that seat back from the delegate too.
+func TestRevokedDelegateLosesSeatOnResolvedRequest(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	standingFixture(t, f)
+	_, err := f.s.CreateAgent(ctx, AdminCLI, "db-bot", "bob")
+	require.NoError(t, err)
+	_, err = f.s.DelegateStanding(ctx, human(f.bob), "prod-sudo", "db-bot", "routine")
+	require.NoError(t, err)
+	r, _, err := f.s.CreateRequest(ctx, f.client.ID, NewRequest{Standing: "prod-sudo"}, "")
+	require.NoError(t, err)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true})
+	require.NoError(t, err)
+	r, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.carl.ID, Approve: true})
+	require.NoError(t, err)
+	require.Equal(t, ReqApproved, r.State)
+	require.Equal(t, "db-bot", seatAssignees(r)[1])
+
+	ds, err := f.s.Delegations(ctx, f.bob.ID)
+	require.NoError(t, err)
+	require.NoError(t, f.s.RevokeDelegation(ctx, human(f.bob), ds[0].ID))
+	r, err = f.s.Request(ctx, r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "bob", seatAssignees(r)[1], "the seat went back to its owner")
+	assert.Equal(t, ReqApproved, r.State)
+}

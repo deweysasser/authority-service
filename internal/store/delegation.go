@@ -107,7 +107,8 @@ func loadSeatRows(ctx context.Context, q querier, reqID string) ([]seatRow, erro
 	return out, rows.Err()
 }
 
-// reroute recomputes every seat's chain of a pending request and records
+// reroute recomputes every seat's chain of an open request (pending, or
+// resolved but still revisable) and records
 // the changes, emitting EvAssigned for each seat whose assignee changed (for
 // every seat when initial). It returns the number of seats re-routed.
 func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial ...bool) (int, error) {
@@ -119,7 +120,7 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 		Scan(&state, &standingID, &requester, &freshAuth); err != nil {
 		return 0, err
 	}
-	if state != ReqPending {
+	if state != ReqPending && state != ReqApproved && state != ReqRejected {
 		return 0, nil
 	}
 	seats, err := loadSeatRows(ctx, tx, reqID)
@@ -221,9 +222,11 @@ func (s *Store) reroute(ctx context.Context, tx *sql.Tx, reqID string, initial .
 	return n, nil
 }
 
-// rerouteStanding re-routes every pending case of a standing request.
+// rerouteStanding re-routes every open case of a standing request: an
+// unvoted seat on a resolved request can still vote (and veto), so a
+// revoked delegate must lose it there too.
 func (s *Store) rerouteStanding(ctx context.Context, tx *sql.Tx, standingID string) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM requests WHERE standing_id = ? AND state = 'pending'`, standingID)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM requests WHERE standing_id = ? AND state IN ('pending', 'approved', 'rejected')`, standingID)
 	if err != nil {
 		return 0, err
 	}
@@ -242,14 +245,14 @@ func (s *Store) rerouteStanding(ctx context.Context, tx *sql.Tx, standingID stri
 	return total, nil
 }
 
-// rerouteActor re-routes every pending request where actor is in a chain
+// rerouteActor re-routes every open request where actor is in a chain
 // (after it was suspended, rejected or resumed).
 func (s *Store) rerouteActor(ctx context.Context, tx *sql.Tx, actorID string) error {
 	// Requests where the actor is in a chain now, or could be (a live
 	// delegation to it applies).
 	rows, err := tx.QueryContext(ctx, `
 		SELECT DISTINCT r.id FROM requests r JOIN seats st ON st.request_id = r.id
-		WHERE r.state = 'pending' AND (
+		WHERE r.state IN ('pending', 'approved', 'rejected') AND (
 		  EXISTS (SELECT 1 FROM json_each(st.chain) WHERE value = ?1)
 		  OR EXISTS (SELECT 1 FROM delegations d WHERE d.delegate_id = ?1 AND d.revoked_at IS NULL
 		    AND ((d.scope_kind = 'request' AND d.scope_id = r.id) OR (d.scope_kind = 'standing' AND d.scope_id = r.standing_id))))`,
