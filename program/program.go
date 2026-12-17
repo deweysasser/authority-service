@@ -16,19 +16,32 @@ var exitFunc = os.Exit
 
 // Options is the structure of program options
 type Options struct {
-	Version bool `help:"Show program version"`
-	// VersionCmd VersionCmd `name:"version" cmd:"" help:"show program version"`
+	Version kong.VersionFlag `help:"Show program version"`
 
 	Debug        bool   `group:"Info" help:"Show debugging information"`
 	OutputFormat string `group:"Info" enum:"auto,jsonl,terminal" default:"auto" help:"How to show program output (auto|terminal|jsonl)"`
 	Quiet        bool   `group:"Info" help:"Be less verbose than usual"`
+
+	Server ServerCmd `cmd:"" help:"Run the approval server"`
+	Admin  AdminCmd  `cmd:"" help:"Offline administration (opens the database directly)"`
+
+	Ask      AskCmd      `cmd:"" help:"Ask for approval (client token)"`
+	Status   StatusCmd   `cmd:"" help:"Show a request"`
+	Watch    WatchCmd    `cmd:"" help:"Print each result revision of a request until it ends"`
+	Withdraw WithdrawCmd `cmd:"" help:"Withdraw a pending request (client token)"`
+	Close    CloseCmd    `cmd:"" help:"Close a resolved request (client token)"`
+	Inbox    InboxCmd    `cmd:"" help:"List requests waiting on my vote"`
+	Vote     VoteCmd     `cmd:"" help:"Approve or reject a request"`
+	End      EndCmd      `cmd:"" help:"End my time-limited approval now"`
 }
 
 // Parse calls the CLI parsing routines
 func (program *Options) Parse(args []string) (*kong.Context, error) {
 	parser, err := kong.New(program,
 		kong.ShortUsageOnError(),
-		// kong.Description("Brief Program Summary"),
+		kong.Vars{"version": Version},
+		kong.Exit(func(code int) { exitFunc(code) }),
+		kong.Description("Approval service: ask humans (or their delegates) for scoped, time-limited approval."),
 	)
 
 	if err != nil {
@@ -39,12 +52,6 @@ func (program *Options) Parse(args []string) (*kong.Context, error) {
 	return parser.Parse(args)
 }
 
-// Run runs the program.  Note that you can specify any argument types as long as they're bound.
-// Useful arguments might be context.Context, log.Logger, Options
-func (program *Options) Run() error {
-	return nil
-}
-
 // AfterApply runs after the options are parsed but before anything runs
 func (program *Options) AfterApply() error {
 	program.initLogging()
@@ -52,11 +59,6 @@ func (program *Options) AfterApply() error {
 }
 
 func (program *Options) initLogging() {
-	if program.Version {
-		fmt.Println(Version)
-		exitFunc(0)
-	}
-
 	switch {
 	case program.Debug:
 		zerolog.SetGlobalLevel(zerolog.DebugLevel)
@@ -66,14 +68,15 @@ func (program *Options) initLogging() {
 		zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	}
 
-	var out io.Writer = os.Stdout
+	// Logs go to stderr so command output on stdout stays clean for scripts.
+	var out io.Writer = os.Stderr
 
 	if os.Getenv("TERM") == "" && runtime.GOOS == "windows" {
-		out = colorable.NewColorableStdout()
+		out = colorable.NewColorableStderr()
 	}
 
 	if program.OutputFormat == "terminal" ||
-		(program.OutputFormat == "auto" && isTerminal(os.Stdout)) {
+		(program.OutputFormat == "auto" && isTerminal(os.Stderr)) {
 		log.Logger = log.Output(zerolog.ConsoleWriter{Out: out})
 	} else {
 		log.Logger = log.Output(out)

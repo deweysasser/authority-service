@@ -8,24 +8,24 @@ import (
 	"github.com/zenizh/go-capturer"
 )
 
-func TestOptions_Run(t *testing.T) {
+type exited int
+
+func TestVersionFlag(t *testing.T) {
 	var program Options
 
-	exitValue := -1
-	exitFunc = func(x int) {
-		exitValue = x
-	}
+	exitFunc = func(x int) { panic(exited(x)) }
 	defer func() { exitFunc = os.Exit }()
 
+	var code exited = -1
 	out := capturer.CaptureStdout(func() {
-
-		_, err := program.Parse([]string{"--version"})
-
-		assert.NoError(t, err)
-
-		// version output is done as part of parsing, so we don't need to run the program
+		defer func() {
+			if v, ok := recover().(exited); ok {
+				code = v
+			}
+		}()
+		_, _ = program.Parse([]string{"--version"})
 	})
 
-	assert.Equal(t, exitValue, 0)
+	assert.Equal(t, exited(0), code)
 	assert.Equal(t, "unknown\n", out)
 }
