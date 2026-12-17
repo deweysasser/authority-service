@@ -214,6 +214,10 @@ func TestGrantPanel(t *testing.T) {
 
 	task, err = e.st.ClaimTask(ctx, x.ID, "", nil)
 	require.NoError(t, err)
+	require.Equal(t, workflow.KindRevoke, task.Kind, "the failed attempt is cleaned up first")
+	require.NoError(t, e.st.CompleteTask(ctx, x.ID, task.LeaseID, workflow.Outcome{}))
+	task, err = e.st.ClaimTask(ctx, x.ID, "", nil)
+	require.NoError(t, err)
 	require.NoError(t, e.st.CompleteTask(ctx, x.ID, task.LeaseID, workflow.Outcome{Details: "serial 1"}))
 	page = mustGet(t, e, erin, "/r/"+id)
 	assert.Contains(t, page, "serial 1")

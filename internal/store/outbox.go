@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -62,20 +63,35 @@ func (s *Store) ClaimOutbox(ctx context.Context, limit int) ([]OutboxItem, error
 			out = append(out, it)
 			chanIDs = append(chanIDs, ch)
 		}
+		err = rows.Err()
 		rows.Close()
+		if err != nil {
+			return err
+		}
+		kept := out[:0]
 		for i := range out {
 			if _, err := tx.ExecContext(ctx, `UPDATE outbox SET next_at = ? WHERE id = ?`, toMS(now.Add(OutboxLease)), out[i].ID); err != nil {
 				return err
 			}
-			if chanIDs[i] == "" {
-				continue
+			if chanIDs[i] != "" {
+				ct, err := s.channelTarget(ctx, tx, chanIDs[i])
+				if errors.Is(err, errUnseal) {
+					// One channel's unreadable secret (a rotated key, say)
+					// fails that row, not the whole batch.
+					if _, err := tx.ExecContext(ctx, `UPDATE outbox SET failed_at = ?, last_error = ? WHERE id = ?`,
+						toMS(now), "channel secret unreadable", out[i].ID); err != nil {
+						return err
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				out[i].Channel = ct
 			}
-			ct, err := s.channelTarget(ctx, tx, chanIDs[i])
-			if err != nil {
-				return err
-			}
-			out[i].Channel = ct
+			kept = append(kept, out[i])
 		}
+		out = kept
 		return nil
 	})
 	return out, err
@@ -98,12 +114,15 @@ func (s *Store) channelTarget(ctx context.Context, tx *sql.Tx, id string) (*Chan
 	if len(sealed) > 0 {
 		sec, err := s.sealer.Open(PurposeWebhook+":"+id, sealed)
 		if err != nil {
-			return nil, fmt.Errorf("webhook secret: %w", err)
+			return nil, fmt.Errorf("webhook secret: %w: %w", errUnseal, err)
 		}
 		ct.Secret = string(sec)
 	}
 	return ct, nil
 }
+
+// errUnseal: a stored secret can't be opened with the current key.
+var errUnseal = errors.New("secret unreadable")
 
 // CompleteOutbox marks a row delivered.
 func (s *Store) CompleteOutbox(ctx context.Context, id int64) error {

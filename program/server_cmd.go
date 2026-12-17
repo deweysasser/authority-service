@@ -171,7 +171,9 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		log.Warn().Msg("no --oidc-issuer: web sign-in is disabled")
 	}
 	srv.Mount(ui.New(srv, uiCfg).Mount)
-	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	// No WriteTimeout: long polls hold responses open (each bounds itself).
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute,
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 
 	servers := []*http.Server{hs}
 	errc := make(chan error, 2)

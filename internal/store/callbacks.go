@@ -23,7 +23,7 @@ var ErrCallbackNotAllowed = errors.New("callback URL is not on the client's allo
 // under the prefix's path at a segment boundary.
 func CallbackMatches(allow []string, raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || hasDotSegment(u.Path) {
 		return false
 	}
 	for _, a := range allow {
@@ -37,6 +37,17 @@ func CallbackMatches(allow []string, raw string) bool {
 		pp := p.EscapedPath()
 		up := u.EscapedPath()
 		if pp == "" || pp == "/" || up == pp || strings.HasPrefix(up, strings.TrimSuffix(pp, "/")+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDotSegment reports a "." or ".." path segment (u.Path is decoded, so
+// %2e%2e counts): a receiver may resolve it outside the allowed prefix.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
 			return true
 		}
 	}

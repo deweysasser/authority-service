@@ -247,17 +247,19 @@ func TestCallbacks(t *testing.T) {
 func TestCallbackMatches(t *testing.T) {
 	allow := []string{"https://a.example/hooks/", "https://b.example:8443/x"}
 	for u, want := range map[string]bool{
-		"https://a.example/hooks/1":      true,
-		"https://A.EXAMPLE/hooks/1":      true,
-		"https://a.example/hooksx":       false,
-		"https://a.example/other":        false,
-		"http://a.example/hooks/1":       false,
-		"https://a.example:444/hooks/1":  false,
-		"https://b.example:8443/x":       true,
-		"https://b.example:8443/x/y":     true,
-		"https://b.example/x":            false,
-		"https://u:p@a.example/hooks/1":  false,
-		"https://a.example/hooks/../etc": true, // the receiver's own path space
+		"https://a.example/hooks/1":          true,
+		"https://A.EXAMPLE/hooks/1":          true,
+		"https://a.example/hooksx":           false,
+		"https://a.example/other":            false,
+		"http://a.example/hooks/1":           false,
+		"https://a.example:444/hooks/1":      false,
+		"https://b.example:8443/x":           true,
+		"https://b.example:8443/x/y":         true,
+		"https://b.example/x":                false,
+		"https://u:p@a.example/hooks/1":      false,
+		"https://a.example/hooks/../etc":     false, // dot-segments, raw or encoded, never match
+		"https://a.example/hooks/%2e%2e/etc": false,
+		"https://a.example/hooks/./1":        false,
 	} {
 		assert.Equal(t, want, CallbackMatches(allow, u), u)
 	}
@@ -274,4 +276,31 @@ func TestChannelAddressIsImmutable(t *testing.T) {
 	assert.ErrorIs(t, err, ErrInvalid)
 	_, err = f.s.UpdateChannel(ctx, f.alice.ID, c.ID, ChannelInput{Kind: c.Kind, Address: c.Address, MinPriority: "high"})
 	require.NoError(t, err, "echoing the current values is fine")
+}
+
+// TestUnreadableSecretFailsOnlyItsRow: a webhook whose secret can't be
+// opened (the key was rotated) fails its own row; the rest still go.
+func TestUnreadableSecretFailsOnlyItsRow(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	withSealer(t, f)
+	_, _, err := f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanWebhook, Address: "https://hooks.example/x"})
+	require.NoError(t, err)
+	_, _, err = f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234567"})
+	require.NoError(t, err)
+	other, err := seal.New([]byte(strings.Repeat("z", 32)))
+	require.NoError(t, err)
+	f.s.SetSealer(other)
+
+	items, err := f.s.ClaimOutbox(ctx, 10)
+	require.NoError(t, err, "one bad secret doesn't fail the batch")
+	require.NotEmpty(t, items)
+	for _, it := range items {
+		require.NotNil(t, it.Channel)
+		assert.NotEqual(t, ChanWebhook, it.Channel.Kind)
+	}
+	var failed int
+	require.NoError(t, f.s.r.QueryRowContext(ctx, `SELECT count(*) FROM outbox WHERE failed_at IS NOT NULL
+		AND last_error = 'channel secret unreadable'`).Scan(&failed))
+	assert.Equal(t, 1, failed)
 }
