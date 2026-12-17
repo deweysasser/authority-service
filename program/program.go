@@ -33,6 +33,11 @@ type Options struct {
 	Inbox    InboxCmd    `cmd:"" help:"List requests waiting on my vote"`
 	Vote     VoteCmd     `cmd:"" help:"Approve or reject a request"`
 	End      EndCmd      `cmd:"" help:"End my time-limited approval now"`
+
+	Delegate    DelegateCmd    `cmd:"" help:"Delegate my seat on a request, or on a standing request"`
+	Escalate    EscalateCmd    `cmd:"" help:"Hand a delegated seat back up the chain"`
+	Delegations DelegationsCmd `cmd:"" help:"List or revoke delegations"`
+	Standing    StandingCmd    `cmd:"" help:"Manage standing requests"`
 }
 
 // Parse calls the CLI parsing routines

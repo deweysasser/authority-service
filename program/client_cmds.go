@@ -54,11 +54,12 @@ func readFileOrEmpty(path string) ([]byte, error) {
 type AskCmd struct {
 	APIFlags
 
-	To                []string `required:"" sep:"," help:"Human(s) to ask, comma-separated"`
+	To                []string `sep:"," help:"Human(s) to ask, comma-separated"`
+	Standing          string   `help:"File a case of this standing request instead (scope file holds requested values)"`
 	Quorum            int      `help:"Approvals needed (required with more than one human)"`
 	NoVeto            bool     `help:"A reject does not veto; only count approvals"`
 	MinHuman          int      `help:"Approvals that must come from humans"`
-	Title             string   `required:"" help:"Title"`
+	Title             string   `help:"Title (one-off requests)"`
 	Justification     string   `help:"Why the request is made"`
 	JustificationFile string   `type:"path" help:"Read the justification from a file (- for stdin)"`
 	Question          string   `help:"The question to answer"`
@@ -74,8 +75,11 @@ type AskCmd struct {
 
 // Run implements ask.
 func (c *AskCmd) Run(ctx context.Context) error {
-	nr := store.NewRequest{To: c.To, Quorum: c.Quorum, MinHumanApprovals: c.MinHuman, Title: c.Title,
-		Justification: c.Justification, Question: c.Question, Priority: c.Priority}
+	if (len(c.To) == 0) == (c.Standing == "") {
+		return errors.New("give either --to or --standing")
+	}
+	nr := store.NewRequest{To: c.To, Standing: c.Standing, Quorum: c.Quorum, MinHumanApprovals: c.MinHuman,
+		Title: c.Title, Justification: c.Justification, Question: c.Question, Priority: c.Priority}
 	if c.NoVeto {
 		f := false
 		nr.Veto = &f
@@ -90,9 +94,10 @@ func (c *AskCmd) Run(ctx context.Context) error {
 	if b, err = readFileOrEmpty(c.ScopeFile); err != nil {
 		return err
 	} else if b != nil {
-		if err := json.Unmarshal(b, &nr.Scope); err != nil {
-			return fmt.Errorf("scope file: %w", err)
+		if !json.Valid(b) {
+			return errors.New("scope file is not valid JSON")
 		}
+		nr.Scope = b
 	}
 	if c.Duration != "" {
 		d, err := time.ParseDuration(c.Duration)

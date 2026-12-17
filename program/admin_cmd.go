@@ -20,6 +20,10 @@ type AdminCmd struct {
 	CreateClient CreateClientCmd `cmd:"" help:"Create an asking client owned by a human; prints its token once"`
 	AcceptClient AcceptClientCmd `cmd:"" help:"Let a client ask a human"`
 	IssueToken   IssueTokenCmd   `cmd:"" help:"Mint an API token for a human or agent; prints it once"`
+	ListActors   ListActorsCmd   `cmd:"" help:"List actors"`
+	SetActor     SetActorCmd     `cmd:"" help:"Approve, reject, suspend or resume an actor"`
+	Grant        GrantRoleCmd    `cmd:"" help:"Grant a role (admin, actor_admin, view_all) to a human"`
+	Revoke       RevokeRoleCmd   `cmd:"" help:"Revoke a role"`
 }
 
 func withStore(ctx context.Context, admin *AdminCmd, fn func(*store.Store) error) error {
@@ -119,4 +123,84 @@ func (c *IssueTokenCmd) Run(ctx context.Context, admin *AdminCmd) error {
 func (a *AdminCmd) AfterApply(kctx *kong.Context) error {
 	kctx.Bind(a)
 	return nil
+}
+
+// ListActorsCmd lists actors, all pages.
+type ListActorsCmd struct {
+	State string `help:"Only actors in this state (pending, active, suspended, rejected)"`
+}
+
+// Run implements the command.
+func (c *ListActorsCmd) Run(ctx context.Context, admin *AdminCmd) error {
+	return withStore(ctx, admin, func(st *store.Store) error {
+		after := ""
+		for {
+			as, err := st.ListActors(ctx, c.State, after, 500)
+			if err != nil {
+				return err
+			}
+			for _, a := range as {
+				_, _ = fmt.Fprintf(stdout, "%s  %-6s %-10s %s %v\n", a.ID, a.Kind, a.State, a.Name, a.Roles)
+			}
+			if len(as) < 500 {
+				return nil
+			}
+			after = as[len(as)-1].Name
+		}
+	})
+}
+
+// SetActorCmd applies a lifecycle verb.
+type SetActorCmd struct {
+	Name string `required:"" help:"Actor name"`
+	Verb string `required:"" enum:"approve,reject,suspend,resume" help:"approve, reject, suspend or resume"`
+}
+
+// Run implements the command.
+func (c *SetActorCmd) Run(ctx context.Context, admin *AdminCmd) error {
+	return withStore(ctx, admin, func(st *store.Store) error {
+		a, err := st.ActorByName(ctx, c.Name)
+		if err != nil {
+			return err
+		}
+		a, err = st.SetActorState(ctx, store.AdminCLI, a.ID, c.Verb)
+		if err == nil {
+			_, _ = fmt.Fprintf(stdout, "%s is %s\n", a.Name, a.State)
+		}
+		return err
+	})
+}
+
+// GrantRoleCmd grants a role.
+type GrantRoleCmd struct {
+	Name string `required:"" help:"Human name"`
+	Role string `required:"" enum:"admin,actor_admin,view_all"`
+}
+
+// Run implements the command.
+func (c *GrantRoleCmd) Run(ctx context.Context, admin *AdminCmd) error {
+	return withStore(ctx, admin, func(st *store.Store) error {
+		a, err := st.ActorByName(ctx, c.Name)
+		if err != nil {
+			return err
+		}
+		return st.GrantRole(ctx, store.AdminCLI, a.ID, c.Role)
+	})
+}
+
+// RevokeRoleCmd revokes a role.
+type RevokeRoleCmd struct {
+	Name string `required:"" help:"Human name"`
+	Role string `required:"" enum:"admin,actor_admin,view_all"`
+}
+
+// Run implements the command.
+func (c *RevokeRoleCmd) Run(ctx context.Context, admin *AdminCmd) error {
+	return withStore(ctx, admin, func(st *store.Store) error {
+		a, err := st.ActorByName(ctx, c.Name)
+		if err != nil {
+			return err
+		}
+		return st.RevokeRole(ctx, store.AdminCLI, a.ID, c.Role)
+	})
 }
