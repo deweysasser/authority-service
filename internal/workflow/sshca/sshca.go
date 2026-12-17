@@ -10,11 +10,19 @@
 // earlier serial for the grant (from Task.Installed and from the issued
 // ledger) is revoked through the KRL when one is configured; without a KRL
 // they stay valid until their own valid_before.
+//
+// Signing goes through a backend: the default "file" signs with a local
+// OpenSSH key and a local serial counter; "vault" (Vault's SSH secrets
+// engine) and "step-ca" (a JWK provisioner) delegate to an external CA,
+// which assigns the serial. Every certificate, whichever backend made it,
+// is checked against what was asked for before it is handed out
+// (checkCert): wider principals, a later valid_before, extra extensions, a
+// dropped critical option, another key or another CA are refused.
 package sshca
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,7 +54,11 @@ type KRLConfig struct {
 
 // Config is the instance's type-specific configuration.
 type Config struct {
-	CAKey         string              `yaml:"ca_key"`         // OpenSSH private key file, unencrypted, mode 0400/0600
+	Backend       string              `yaml:"backend"`        // file (default) | vault | step-ca
+	CAKey         string              `yaml:"ca_key"`         // file backend: OpenSSH private key file, unencrypted, mode 0400/0600
+	CAPublicKey   string              `yaml:"ca_public_key"`  // CA public key file; required for krl with an external backend
+	Vault         *VaultConfig        `yaml:"vault"`          // backend: vault
+	StepCA        *StepCAConfig       `yaml:"step_ca"`        // backend: step-ca
 	Principals    map[string][]string `yaml:"principals"`     // account level -> principals; "{user}" = requester name
 	ForceCommand  string              `yaml:"force_command"`  // optional force-command critical option
 	SourceAddress string              `yaml:"source_address"` // optional source-address critical option (CIDR list)
@@ -76,7 +88,9 @@ func init() {
 type CA struct {
 	instance string
 	cfg      Config
-	signer   ssh.Signer
+	signer   ssh.Signer    // file backend only
+	caPub    ssh.PublicKey // nil for an external backend without ca_public_key
+	backend  backend
 	state    string
 	now      func() time.Time
 	timeout  time.Duration
@@ -109,30 +123,16 @@ func (c *CA) validate() error {
 	if err := os.MkdirAll(c.state, 0o700); err != nil {
 		return err
 	}
-	if cfg.CAKey == "" {
-		return errors.New("ca_key is required")
-	}
-	st, err := os.Stat(cfg.CAKey)
-	if err != nil {
-		return fmt.Errorf("ca_key: %w", err)
-	}
-	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("ca_key %s is mode %04o: must not be group or world accessible", cfg.CAKey, st.Mode().Perm())
-	}
-	pem, err := os.ReadFile(cfg.CAKey)
-	if err != nil {
-		return fmt.Errorf("ca_key: %w", err)
-	}
-	signer, err := ssh.ParsePrivateKey(pem)
-	if err != nil {
-		// Don't wrap: the error must not echo key material.
-		var pp *ssh.PassphraseMissingError
-		if errors.As(err, &pp) {
-			return errors.New("ca_key is encrypted; an unencrypted key is required")
+	if cfg.Timeout != "" {
+		d, err := time.ParseDuration(cfg.Timeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("timeout: bad duration %q", cfg.Timeout)
 		}
-		return errors.New("ca_key: not a valid OpenSSH private key")
+		c.timeout = d
 	}
-	c.signer = signer
+	if err := c.setupBackend(); err != nil {
+		return err
+	}
 	if len(cfg.Principals) == 0 {
 		return errors.New("principals: at least one account is required")
 	}
@@ -160,13 +160,6 @@ func (c *CA) validate() error {
 	if cfg.SSHKeygen == "" {
 		cfg.SSHKeygen = "ssh-keygen"
 	}
-	if cfg.Timeout != "" {
-		d, err := time.ParseDuration(cfg.Timeout)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("timeout: bad duration %q", cfg.Timeout)
-		}
-		c.timeout = d
-	}
 	if k := cfg.KRL; k != nil {
 		if k.Path == "" {
 			return errors.New("krl.path is required")
@@ -174,8 +167,98 @@ func (c *CA) validate() error {
 		if len(k.Publish) > 0 && k.Publish[0] == "" {
 			return errors.New("krl.publish: empty command")
 		}
+		if c.caPub == nil {
+			return fmt.Errorf("krl with backend %s needs ca_public_key", cfg.Backend)
+		}
 	}
 	return nil
+}
+
+// setupBackend builds the signing backend and loads the CA public key.
+func (c *CA) setupBackend() error {
+	cfg := &c.cfg
+	if cfg.Backend == "" {
+		cfg.Backend = BackendFile
+	}
+	if cfg.Backend != BackendFile && cfg.CAKey != "" {
+		return fmt.Errorf("ca_key is only for backend %s", BackendFile)
+	}
+	if cfg.Backend != BackendVault && cfg.Vault != nil {
+		return fmt.Errorf("vault is only for backend %s", BackendVault)
+	}
+	if cfg.Backend != BackendStepCA && cfg.StepCA != nil {
+		return fmt.Errorf("step_ca is only for backend %s", BackendStepCA)
+	}
+	switch cfg.Backend {
+	case BackendFile:
+		signer, err := loadCAKey(cfg.CAKey)
+		if err != nil {
+			return err
+		}
+		c.signer = signer
+		c.caPub = signer.PublicKey()
+		c.backend = &fileBackend{ca: c, signer: signer}
+	case BackendVault:
+		b, err := newVault(cfg.Vault, c.timeout)
+		if err != nil {
+			return err
+		}
+		c.backend = b
+	case BackendStepCA:
+		b, err := newStepCA(cfg.StepCA, c.timeout, c.now)
+		if err != nil {
+			return err
+		}
+		c.backend = b
+	default:
+		return fmt.Errorf("backend: unknown %q (file, vault or step-ca)", cfg.Backend)
+	}
+	if cfg.CAPublicKey != "" {
+		b, err := os.ReadFile(cfg.CAPublicKey)
+		if err != nil {
+			return fmt.Errorf("ca_public_key: %w", err)
+		}
+		pk, _, _, _, err := ssh.ParseAuthorizedKey(b)
+		if err != nil {
+			return fmt.Errorf("ca_public_key %s: not an OpenSSH public key", cfg.CAPublicKey)
+		}
+		if _, ok := pk.(*ssh.Certificate); ok {
+			return fmt.Errorf("ca_public_key %s: a certificate, not a key", cfg.CAPublicKey)
+		}
+		if c.caPub != nil && !bytes.Equal(c.caPub.Marshal(), pk.Marshal()) {
+			return errors.New("ca_public_key does not match ca_key")
+		}
+		c.caPub = pk
+	}
+	return nil
+}
+
+// loadCAKey loads and checks the file backend's private key.
+func loadCAKey(path string) (ssh.Signer, error) {
+	if path == "" {
+		return nil, errors.New("ca_key is required")
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("ca_key: %w", err)
+	}
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("ca_key %s is mode %04o: must not be group or world accessible", path, st.Mode().Perm())
+	}
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ca_key: %w", err)
+	}
+	signer, err := ssh.ParsePrivateKey(pem)
+	if err != nil {
+		// Don't wrap: the error must not echo key material.
+		var pp *ssh.PassphraseMissingError
+		if errors.As(err, &pp) {
+			return nil, errors.New("ca_key is encrypted; an unencrypted key is required")
+		}
+		return nil, errors.New("ca_key: not a valid OpenSSH private key")
+	}
+	return signer, nil
 }
 
 // Caps implements workflow.Type.
@@ -187,9 +270,13 @@ func (c *CA) Caps() workflow.Caps {
 	return workflow.Caps{NativeExpiry: true, EarlyEnd: ee}
 }
 
-// PublicKey is the CA's public key, in authorized_keys format.
+// PublicKey is the CA's public key, in authorized_keys format ("" for an
+// external backend without ca_public_key).
 func (c *CA) PublicKey() string {
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(c.signer.PublicKey())))
+	if c.caPub == nil {
+		return ""
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(c.caPub)))
 }
 
 func (c *CA) principals(t workflow.Task) ([]string, error) {
@@ -268,8 +355,9 @@ func clean(s string) string {
 	}, s)
 }
 
-// issue signs a new certificate for t and records it in the ledger.
-func (c *CA) issue(t workflow.Task) (workflow.Outcome, uint64, error) {
+// issue signs a new certificate for t, checks it, and records it in the
+// ledger.
+func (c *CA) issue(ctx context.Context, t workflow.Task) (workflow.Outcome, uint64, error) {
 	if t.GrantID == "" || strings.ContainsAny(t.GrantID, " \t\r\n") {
 		return workflow.Outcome{}, 0, workflow.Permanentf("bad grant id %q", t.GrantID)
 	}
@@ -304,33 +392,43 @@ func (c *CA) issue(t workflow.Task) (workflow.Outcome, uint64, error) {
 			perms.Extensions[ext] = ""
 		}
 	}
-	serial, err := c.nextSerial()
+	keyID := clean(fmt.Sprintf("approval:%s:%s", t.RequestID, t.Requester.Name))
+	req := signRequest{
+		Now:             now,
+		Key:             pk,
+		KeyID:           keyID,
+		Principals:      principals,
+		ValidAfter:      now.Add(-ClockSkew),
+		ValidBefore:     *t.ValidUntil,
+		CriticalOptions: perms.CriticalOptions,
+		Extensions:      perms.Extensions,
+	}
+	cert, err := c.backend.sign(ctx, req)
 	if err != nil {
 		return workflow.Outcome{}, 0, err
 	}
-	keyID := clean(fmt.Sprintf("approval:%s:%s", t.RequestID, t.Requester.Name))
-	cert := &ssh.Certificate{
-		Key:             pk,
-		Serial:          serial,
-		CertType:        ssh.UserCert,
-		KeyId:           keyID,
-		ValidPrincipals: principals,
-		ValidAfter:      uint64(now.Add(-ClockSkew).Unix()),
-		ValidBefore:     uint64(t.ValidUntil.Unix()),
-		Permissions:     perms,
-	}
-	if err := cert.SignCert(rand.Reader, c.signer); err != nil {
-		return workflow.Outcome{}, 0, fmt.Errorf("sign: %w", err)
-	}
-	if err := c.addLedger(ledgerEntry{GrantID: t.GrantID, Serial: serial, ValidBefore: t.ValidUntil.Unix()}); err != nil {
+	if err := checkCert(cert, req, c.caPub, now); err != nil {
+		err = workflow.Permanentf("%s CA returned a certificate that was not handed out: %v", c.cfg.Backend, err)
+		// Never handed out, but it exists: put it in the KRL too.
+		if c.cfg.KRL != nil && cert != nil && cert.Serial != 0 {
+			if kerr := c.revokeSerials(ctx, []revoked{{Serial: cert.Serial, ValidBefore: int64(min(cert.ValidBefore, 1<<62))}}); kerr != nil {
+				err = errors.Join(err, kerr)
+			}
+		}
 		return workflow.Outcome{}, 0, err
 	}
-	in, _ := json.Marshal(Installed{Serial: serial, ValidBefore: t.ValidUntil.Unix(), KeyID: keyID, Principals: principals})
+	serial := cert.Serial
+	validBefore := int64(cert.ValidBefore)
+	if err := c.addLedger(ledgerEntry{GrantID: t.GrantID, Serial: serial, ValidBefore: validBefore}); err != nil {
+		return workflow.Outcome{}, 0, err
+	}
+	in, _ := json.Marshal(Installed{Serial: serial, ValidBefore: validBefore, KeyID: cert.KeyId, Principals: cert.ValidPrincipals})
+	until := time.Unix(validBefore, 0)
 	return workflow.Outcome{
 		Installed: in,
 		Artifact:  string(ssh.MarshalAuthorizedKey(cert)),
 		Details: fmt.Sprintf("certificate serial %d for %s, valid until %s", serial,
-			strings.Join(principals, ","), t.ValidUntil.UTC().Format(time.RFC3339)),
+			strings.Join(cert.ValidPrincipals, ","), until.UTC().Format(time.RFC3339)),
 	}, serial, nil
 }
 
@@ -339,7 +437,7 @@ func (c *CA) issue(t workflow.Task) (workflow.Outcome, uint64, error) {
 func (c *CA) replace(ctx context.Context, t workflow.Task) (workflow.Outcome, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out, serial, err := c.issue(t)
+	out, serial, err := c.issue(ctx, t)
 	if err != nil {
 		return workflow.Outcome{}, err
 	}
