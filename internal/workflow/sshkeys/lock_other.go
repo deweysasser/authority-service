@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !(linux || darwin || freebsd || netbsd || openbsd || dragonfly)
 
 package sshkeys
 
@@ -19,6 +19,10 @@ func ownedByRoot(fs.FileInfo) bool { return false }
 
 func chownIn(*os.Root, string, string) error { return nil }
 
-func chownFile(*os.File, string) {}
+const openNonblock = 0
 
-func chownLike(*os.File, fs.FileInfo) {}
+func chownFile(*os.File, string) error { return nil }
+
+func chownLike(*os.File, fs.FileInfo) error { return nil }
+
+func safeTree(string) bool { return false }

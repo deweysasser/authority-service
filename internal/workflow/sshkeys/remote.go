@@ -46,7 +46,7 @@ uidof() { stat -c %u -- "$1" 2>/dev/null || stat -f %u -- "$1"; }
 # no one but root can swap anything inside it.
 safe_for_root() {
   [ -d "$1" ] && [ ! -L "$1" ] && [ "$(uidof "$1")" = 0 ] &&
-    [ -z "$(find "$1" -maxdepth 0 \( -perm -0002 -o -perm -0020 \) -print)" ]
+    [ "$(find "$1" -maxdepth 0 ! -perm -0002 ! -perm -0020 -print 2>/dev/null)" = "$1" ]
 }
 # safe_tree: d and every directory above it are root's alone, so no one
 # else can have swapped any part of the path. Both paths are walked: the
@@ -61,14 +61,12 @@ safe_tree() {
     else
       safe_for_root "$t" || return 1
     fi
-    [ "$t" = / ] && break
-    t=$(dirname -- "$t")
+    u=$(dirname -- "$t"); [ "$u" = "$t" ] && break; t=$u
   done
   t=$(cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
   while :; do
     safe_for_root "$t" || return 1
-    [ "$t" = / ] && return 0
-    t=$(dirname -- "$t")
+    u=$(dirname -- "$t"); [ "$u" = "$t" ] && return 0; t=$u
   done
 }
 # As root for another account, a key file in a directory that account
@@ -79,20 +77,24 @@ if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && [ -z "${AP_ASUSER:-}" ]; then
   d=$dir
   if [ ! -e "$d" ]; then d=$(dirname -- "$d"); fi
   if ! safe_tree "$d"; then
-    export AP_ASUSER=1 AP_MODE="$mode" AP_PATH="$path" AP_OWNER="$owner" AP_N="$n" AP_SCRIPT="$0"
+    # Only what the script needs crosses to the account: not the
+    # executor's ssh environment (agent sockets and the like).
+    set -- PATH="$PATH" AP_ASUSER=1 AP_MODE="$mode" AP_PATH="$path" AP_OWNER="$owner" AP_N="$n" AP_SCRIPT="$0"
     cd /
     if command -v runuser >/dev/null 2>&1; then
-      exec runuser -u "$owner" -- sh -c "$AP_SCRIPT" "$AP_SCRIPT"
+      exec runuser -u "$owner" -- env -i "$@" sh -c "$0" "$0"
     elif command -v setpriv >/dev/null 2>&1; then
-      exec setpriv --reuid="$(id -u -- "$owner")" --regid="$(id -g -- "$owner")" --init-groups -- sh -c "$AP_SCRIPT" "$AP_SCRIPT"
+      exec setpriv --reuid="$(id -u -- "$owner")" --regid="$(id -g -- "$owner")" --init-groups -- env -i "$@" sh -c "$0" "$0"
     else
-      exec su -s /bin/sh -c 'exec sh -c "$AP_SCRIPT" "$AP_SCRIPT"' -- "$owner"
+      # util-linux su; BSD/macOS su lacks -s and -c (use runuser or sudo there).
+      exec env -i "$@" su -s /bin/sh -c 'exec sh -c "$AP_SCRIPT" "$AP_SCRIPT"' -- "$owner"
     fi
   fi
 fi
 tmp=
 work=$(mktemp -d)
 trap 'rm -rf "$work"; if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
+trap 'exit 129' HUP INT TERM
 : > "$work/ids"
 : > "$work/removed"
 i=0
@@ -130,15 +132,18 @@ for f in "$base" "$base.lock"; do
 done
 if command -v flock >/dev/null 2>&1; then
   exec 9>>"$base.lock"
-  flock -w 60 9
+  flock -w 20 9
 fi
 if [ -L "$base" ]; then echo "refusing to follow a symlink: $path" >&2; exit 4; fi
 path=$base
 if [ ! -e "$path" ] && [ ! -s "$work/new" ]; then exit 0; fi
-src=$path
+if [ -e "$path" ] && [ ! -f "$path" ]; then echo "$path is not a regular file" >&2; exit 4; fi
+src=./$path
 if [ ! -e "$path" ]; then src=/dev/null; fi
 tmp=$(mktemp "./$path.XXXXXX")
-awk -v idf="$work/ids" -v mode="$mode" -v out="$tmp" -v rem="$work/removed" '
+# Names go through the environment: awk -v would mangle backslashes.
+IDF=$work/ids MODE=$mode OUT=$tmp REM=$work/removed awk '
+BEGIN { idf = ENVIRON["IDF"]; mode = ENVIRON["MODE"]; out = ENVIRON["OUT"]; rem = ENVIRON["REM"] }
 FILENAME == idf { ids["approval:" $0] = 1; next }
 {
   if (NF > 0) {
@@ -153,13 +158,15 @@ FILENAME == idf { ids["approval:" $0] = 1; next }
 if [ ! -s "$work/removed" ] && [ ! -s "$work/new" ]; then exit 0; fi
 cat "$work/new" >> "$tmp"
 chmod 600 "$tmp" # ./name: no leading dash (BSD chmod takes no --)
+# As root, the new file gets the old one's owner, or the account's: a key
+# file left root's 0600 is one sshd won't read for the account.
 if [ "$(id -u)" = 0 ]; then
   if [ -e "$path" ]; then
-    own=$(stat -c %u:%g -- "$path" 2>/dev/null || stat -f %u:%g -- "$path" 2>/dev/null || true)
-    if [ -n "$own" ]; then chown -- "$own" "$tmp" 2>/dev/null || true; fi
+    own=$(stat -c %u:%g -- "$path" 2>/dev/null || stat -f %u:%g -- "$path")
   else
-    chown -- "$owner" "$tmp" 2>/dev/null || true
+    own=$owner:$(id -g -- "$owner")
   fi
+  chown -- "$own" "$tmp"
 fi
 sync "$tmp" 2>/dev/null || sync
 mv -f -- "$tmp" "$path"
@@ -208,8 +215,11 @@ func (e *remoteEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 	cmd.Stderr = &errb
 	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("ssh %s: timed out", e.dest)
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("ssh %s: %w", e.dest, ctx.Err())
 		}
 		return nil, fmt.Errorf("ssh %s: %v: %s", e.dest, err, tail(errb.Bytes(), 1024))
 	}

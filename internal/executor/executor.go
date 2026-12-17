@@ -272,14 +272,12 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 	case workflow.KindGrant, workflow.KindUpdate:
 		// Record the deadline before touching anything: a grant that fails
 		// halfway (one host done, the next unreachable) is still revoked
-		// on this executor's clock if the server is gone.
-		prev, known := e.state.Get(t.GrantID)
-		installed := t.Installed
-		if known && len(installed) == 0 {
-			installed = prev.Installed
-		}
+		// on this executor's clock if the server is gone. No Installed yet:
+		// an update may reach beyond what was installed before, and every
+		// type revokes without it (sshkeys sweeps every host, sshca and
+		// onecli use their ledgers).
 		if err := e.state.Put(t.GrantID, LocalGrant{Instance: t.Instance, RequestID: t.RequestID,
-			ValidUntil: *t.ValidUntil, Installed: installed}); err != nil {
+			ValidUntil: *t.ValidUntil}); err != nil {
 			return workflow.Outcome{}, fmt.Errorf("saving state: %w", err)
 		}
 		var out workflow.Outcome

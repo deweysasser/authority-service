@@ -3,6 +3,7 @@
 package sshkeys
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -456,9 +458,11 @@ func newRootSim(t *testing.T, notRoot, writable string) *rootSim {
 			"if [ \"$m\" = . ]; then if [ \"$last\" = . ]; then echo " + me + "; else echo 0; fi; exit 0; fi\n" +
 			"if [ \"$last\" = . ]; then last=$(pwd -P); fi\n" +
 			"case \"$last\" in *\"$m\") [ -n \"$m\" ] && { echo " + me + "; exit 0; } ;; esac\necho 0\n",
-		// find D -maxdepth 0 ( -perm ... ) -print: writable if D contains the marker.
-		"find":    "#!/bin/sh\nm=" + shellQuote(writable) + "\ncase \"$1\" in *\"$m\"*) [ -n \"$m\" ] && echo \"$1\" ;; esac\nexit 0\n",
+		// find D -maxdepth 0 ! -perm -0002 ! -perm -0020 -print: prints D
+		// unless it contains the writable marker.
+		"find":    "#!/bin/sh\nm=" + shellQuote(writable) + "\ncase \"$1\" in *\"$m\"*) [ -n \"$m\" ] && exit 0 ;; esac\necho \"$1\"\n",
 		"runuser": "#!/bin/sh\necho \"$2\" >> " + shellQuote(r.log) + "\nshift 3\nexec \"$@\"\n",
+		"chown":   "#!/bin/sh\nexit 0\n", // we aren't really root
 	}
 	for name, script := range fake {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
@@ -550,4 +554,58 @@ func TestRemoteAsRoot(t *testing.T) {
 		assert.Equal(t, os.FileMode(0o755), st.Mode().Perm())
 		assert.Empty(t, r.dropped(t))
 	})
+}
+
+// TestLocalRefusesFIFOAndOversize: a FIFO planted as the key file fails the
+// edit at once instead of blocking every task on the instance, and a file
+// too big to read whole is refused, not rewritten truncated.
+func TestLocalRefusesFIFOAndOversize(t *testing.T) {
+	f := newFixture(t, false, "")
+	path := f.file("db-2", "deploy")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	done := make(chan error, 1)
+	go func() { done <- grantDeploy(t, f) }()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "not a regular file")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the edit blocked on a FIFO")
+	}
+
+	require.NoError(t, os.Remove(path))
+	big := bytes.Repeat([]byte("# filler line\n"), maxKeyFile/14+2)
+	require.NoError(t, os.WriteFile(path, big, 0o600))
+	require.ErrorContains(t, grantDeploy(t, f), "refusing to rewrite")
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, len(big), len(after), "left as it was")
+}
+
+// TestRemoteFindFailureIsUnsafe: if find can't vouch for a directory
+// (missing, or failing), root doesn't edit in place.
+func TestRemoteFindFailureIsUnsafe(t *testing.T) {
+	r := newRootSim(t, "", "")
+	require.NoError(t, os.WriteFile(filepath.Join(r.bin, "find"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	f := newFixture(t, true, "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+	require.NoError(t, grantDeploy(t, f))
+	assert.Equal(t, "deploy\n", r.dropped(t))
+}
+
+// TestRemoteRefusesFIFO: the remote script refuses a key file that isn't a
+// regular file instead of blocking on it.
+func TestRemoteRefusesFIFO(t *testing.T) {
+	f := newFixture(t, true, "")
+	path := f.file("db-2", "deploy")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	done := make(chan error, 1)
+	go func() { done <- grantDeploy(t, f) }()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "not a regular file")
+	case <-time.After(20 * time.Second):
+		t.Fatal("the remote edit blocked on a FIFO")
+	}
 }

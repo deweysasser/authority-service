@@ -116,6 +116,21 @@ func openKeyDir(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+// maxKeyFile bounds a key file we read and rewrite whole.
+const maxKeyFile = 16 << 20
+
+// rootsAlone reports whether the opened directory r, reached by path, is
+// root's alone all the way up: the path is checked, and r must still be
+// the directory the path names (so a swap after opening is caught).
+func rootsAlone(r *os.Root, path string) bool {
+	if !safeTree(path) {
+		return false
+	}
+	opened, err1 := r.Stat(".")
+	named, err2 := os.Stat(path)
+	return err1 == nil && err2 == nil && os.SameFile(opened, named)
+}
+
 // makeKeyDir creates the last level of dir (e.g. ~/.ssh) inside its
 // opened parent, so nothing is created or re-moded through a symlink. As
 // root for another account the parent must exist and be the account's or
@@ -140,8 +155,8 @@ func makeKeyDir(dir, owner string) error {
 		if err != nil {
 			return err
 		}
-		if !ownedByAccount(st, owner) && !ownedByRoot(st) {
-			return fmt.Errorf("%s is not owned by %s or root", parent, owner)
+		if !ownedByAccount(st, owner) && !rootsAlone(pr, parent) {
+			return fmt.Errorf("%s is neither %s's nor root's alone", parent, owner)
 		}
 	}
 	if err := pr.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -170,11 +185,11 @@ func (localEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	if st, err := root.Stat("."); err != nil || !(ownedByAccount(st, r.owner) || ownedByRoot(st)) {
+	if st, err := root.Stat("."); err != nil || !(ownedByAccount(st, r.owner) || rootsAlone(root, dir)) {
 		// Running as root for another account: only that account's own
-		// directory, or a root-owned one, is edited (a ~/.ssh swapped for
-		// another account's is refused). Inside, os.Root never follows a
-		// symlink out of the directory.
+		// directory, or one that is root's alone all the way up (so the
+		// account can't have pointed the path at root's), is edited.
+		// Inside, os.Root never follows a symlink out of the directory.
 		return nil, fmt.Errorf("%s is not owned by %s", dir, r.owner)
 	}
 
@@ -196,7 +211,7 @@ func (localEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 
 	var content []byte
 	var st fs.FileInfo
-	f, err := root.Open(base)
+	f, err := root.OpenFile(base, os.O_RDONLY|openNonblock, 0)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -207,7 +222,10 @@ func (localEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 			err = fmt.Errorf("%s is not a regular file", r.path)
 		}
 		if err == nil {
-			content, err = io.ReadAll(io.LimitReader(f, 16<<20))
+			content, err = io.ReadAll(io.LimitReader(f, maxKeyFile+1))
+			if err == nil && len(content) > maxKeyFile {
+				err = fmt.Errorf("%s is over %d bytes; refusing to rewrite it", r.path, maxKeyFile)
+			}
 		}
 		_ = f.Close()
 		if err != nil {
@@ -253,9 +271,14 @@ func writeAtomic(root *os.Root, base string, data []byte, mode fs.FileMode, old 
 		return err
 	}
 	if old != nil {
-		chownLike(f, old)
+		err = chownLike(f, old)
 	} else {
-		chownFile(f, owner)
+		err = chownFile(f, owner)
+	}
+	if err != nil {
+		// A key file root keeps is one sshd won't read for the account.
+		_ = f.Close()
+		return fmt.Errorf("chown: %w", err)
 	}
 	if err = f.Sync(); err != nil {
 		_ = f.Close()
