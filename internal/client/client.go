@@ -165,3 +165,40 @@ func (c *Client) Inbox(ctx context.Context, wait time.Duration) ([]Doc, error) {
 	err := c.do(ctx, "GET", path, nil, nil, &out)
 	return out.Requests, err
 }
+
+// Do calls any endpoint: body is JSON-encoded if non-nil, the response is
+// decoded into out if non-nil.
+func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
+	return c.do(ctx, method, path, nil, body, out)
+}
+
+// All pages through a cursor-paginated list endpoint to the end, calling
+// page for each response body.
+func (c *Client) All(ctx context.Context, path string, page func(json.RawMessage) error) error {
+	cursor := ""
+	for {
+		p := path
+		if cursor != "" {
+			sep := "?"
+			if strings.Contains(p, "?") {
+				sep = "&"
+			}
+			p += sep + "cursor=" + url.QueryEscape(cursor)
+		}
+		var raw json.RawMessage
+		if err := c.do(ctx, "GET", p, nil, nil, &raw); err != nil {
+			return err
+		}
+		if err := page(raw); err != nil {
+			return err
+		}
+		var next struct {
+			Next string `json:"next_cursor"`
+		}
+		_ = json.Unmarshal(raw, &next)
+		if next.Next == "" || next.Next == cursor {
+			return nil
+		}
+		cursor = next.Next
+	}
+}

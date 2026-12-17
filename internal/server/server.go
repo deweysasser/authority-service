@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +18,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/approval-service/internal/obs"
 	"github.com/deweysasser/approval-service/internal/store"
 )
 
@@ -25,48 +27,144 @@ const MaxWait = 60 * time.Second
 
 const maxBody = 64 << 10
 
+// Rate limits (spec §5.2, §10, §14).
+const (
+	registerInterval = time.Minute // agent/executor registration per source IP
+	registerBurst    = 5
+	voteInterval     = time.Second // agents: 60 votes/min
+	voteBurst        = 60
+	createInterval   = time.Second // per client
+	createBurst      = 120
+)
+
 // Config configures a Server.
 type Config struct {
 	Store     *store.Store
 	PublicURL string // base for request URLs, e.g. https://approvals.example
 	Logger    zerolog.Logger
+	Metrics   *obs.Metrics
 	// TimerInterval is how often expiry and lapse run. Default 1s.
 	TimerInterval time.Duration
+	// MaxAuthAge is --vote-max-auth-age: the oldest sign-in a human may vote
+	// under. Zero disables the server-wide limit (requests may still set
+	// fresh_auth).
+	MaxAuthAge time.Duration
+	// PendingActorTTL prunes unapproved actors (default 14 days).
+	PendingActorTTL time.Duration
+	// AutoCloseAfter closes resolved requests this long after their last
+	// revision (default 30 days).
+	AutoCloseAfter time.Duration
+	// TrustProxy uses X-Forwarded-For for rate-limit keys.
+	TrustProxy bool
+	Version    string
+	// Ready reports extra readiness problems (OIDC discovery, outbox).
+	Ready func(ctx context.Context) error
 }
 
 // Server serves the API.
 type Server struct {
-	cfg Config
-	st  *store.Store
-	hub *hub
+	cfg      Config
+	st       *store.Store
+	hub      *hub
+	register *limiter
+	votes    *limiter
+	creates  *limiter
+	extra    []func(*http.ServeMux) // more routes (UI, executor API)
+
+	grantView GrantView
 }
 
-// New returns a Server.
+// New returns a Server and subscribes it to the store's events.
 func New(cfg Config) *Server {
 	if cfg.TimerInterval <= 0 {
 		cfg.TimerInterval = time.Second
 	}
+	if cfg.PendingActorTTL <= 0 {
+		cfg.PendingActorTTL = 14 * 24 * time.Hour
+	}
+	if cfg.AutoCloseAfter <= 0 {
+		cfg.AutoCloseAfter = 30 * 24 * time.Hour
+	}
+	if cfg.Metrics == nil {
+		cfg.Metrics = obs.New(cfg.Store)
+	}
 	cfg.PublicURL = strings.TrimRight(cfg.PublicURL, "/")
-	return &Server{cfg: cfg, st: cfg.Store, hub: newHub()}
+	s := &Server{cfg: cfg, st: cfg.Store, hub: newHub(),
+		register: newLimiter(registerInterval, registerBurst, cfg.Store.Now),
+		votes:    newLimiter(voteInterval, voteBurst, cfg.Store.Now),
+		creates:  newLimiter(createInterval, createBurst, cfg.Store.Now)}
+	cfg.Store.AddListener(s.onEvents)
+	cfg.Store.AddListener(cfg.Metrics.OnEvents)
+	return s
 }
+
+// Store returns the server's store.
+func (s *Server) Store() *store.Store { return s.st }
+
+// Logger returns the server's logger.
+func (s *Server) Logger() zerolog.Logger { return s.cfg.Logger }
+
+// Metrics returns the server's metrics.
+func (s *Server) Metrics() *obs.Metrics { return s.cfg.Metrics }
+
+// PublicURL returns the configured base URL.
+func (s *Server) PublicURL() string { return s.cfg.PublicURL }
+
+// MaxAuthAge returns the server-wide step-up age.
+func (s *Server) MaxAuthAge() time.Duration { return s.cfg.MaxAuthAge }
+
+// RequestURL is the approval page of a request.
+func (s *Server) RequestURL(id string) string { return s.cfg.PublicURL + "/r/" + id }
+
+// Mount adds routes to the handler (UI, executor API). Call before Handler.
+func (s *Server) Mount(f func(*http.ServeMux)) { s.extra = append(s.extra, f) }
+
+// onEvents wakes long-poll waiters after each commit.
+func (s *Server) onEvents(evs []store.Event) {
+	var keys []string
+	for _, e := range evs {
+		if e.RequestID != "" {
+			keys = append(keys, "req:"+e.RequestID)
+		}
+		if e.Kind == store.EvAssigned || e.Kind == store.EvEscalated {
+			keys = append(keys, "actor:"+e.Actor, "actor:"+e.PrevActor)
+		}
+		if e.Kind == store.EvResult || e.Kind == store.EvWithdrawn || e.Kind == store.EvExpired {
+			keys = append(keys, "inbox:"+e.RequestID)
+		}
+		if e.Kind == store.EvGrant {
+			keys = append(keys, "grants")
+		}
+	}
+	s.hub.notify(keys...)
+}
+
+// Wake notifies long-poll waiters on keys (used by other packages).
+func (s *Server) Wake(keys ...string) { s.hub.notify(keys...) }
+
+// Subscribe registers for wakeups on keys.
+func (s *Server) Subscribe(keys ...string) (<-chan struct{}, func()) { return s.hub.subscribe(keys...) }
 
 type ctxKey struct{}
 
-func principal(r *http.Request) store.Principal {
+// PrincipalFrom returns the authenticated principal of an API request.
+func PrincipalFrom(r *http.Request) store.Principal {
 	p, _ := r.Context().Value(ctxKey{}).(store.Principal)
 	return p
 }
+
+func principal(r *http.Request) store.Principal { return PrincipalFrom(r) }
 
 // Handler returns the HTTP handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok\n") })
+	mux.HandleFunc("GET /readyz", s.readyz)
 
-	client := func(h http.HandlerFunc) http.Handler { return s.authed(h, auth.KindClient) }
-	voter := func(h http.HandlerFunc) http.Handler { return s.authed(h, auth.KindHuman, auth.KindAgent) }
-	anyone := func(h http.HandlerFunc) http.Handler {
-		return s.authed(h, auth.KindClient, auth.KindHuman, auth.KindAgent)
-	}
+	client := s.kinds(auth.KindClient)
+	voter := s.kinds(auth.KindHuman, auth.KindAgent)
+	hum := s.kinds(auth.KindHuman)
+	anyone := s.kinds(auth.KindClient, auth.KindHuman, auth.KindAgent)
 
 	mux.Handle("POST /requests", client(s.createRequest))
 	mux.Handle("GET /requests", client(s.listRequests))
@@ -74,9 +172,52 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /request/{id}/withdraw", client(s.withdraw))
 	mux.Handle("POST /request/{id}/close", client(s.closeRequest))
 	mux.Handle("POST /request/{id}/vote", voter(s.vote))
-	mux.Handle("GET /me", anyone(s.me))
+	mux.Handle("POST /request/{id}/delegate", hum(s.delegate))
+	mux.Handle("POST /request/{id}/escalate", voter(s.escalate))
+
+	mux.Handle("GET /me", s.authed(s.me, true, auth.KindClient, auth.KindHuman, auth.KindAgent, auth.KindExecutor))
 	mux.Handle("GET /me/inbox", voter(s.inbox))
+	mux.Handle("GET /me/history", voter(s.history))
+
+	mux.Handle("GET /standing", anyone(s.listStanding))
+	mux.Handle("POST /standing", hum(s.createStanding))
+	mux.Handle("GET /standing/{key}", anyone(s.getStanding))
+	mux.Handle("PUT /standing/{key}", hum(s.updateStanding))
+	mux.Handle("POST /standing/{key}/archive", hum(s.archiveStanding))
+	mux.Handle("POST /standing/{key}/requests", voter(s.fileCase))
+
+	mux.Handle("GET /delegations", voter(s.listDelegations))
+	mux.Handle("POST /delegations", hum(s.createDelegation))
+	mux.Handle("POST /delegations/{id}/revoke", hum(s.revokeDelegation))
+
+	mux.HandleFunc("POST /agents", s.registerAgent)
+
+	mux.Handle("GET /admin/actors", hum(s.adminActors))
+	mux.Handle("POST /admin/actor/{id}/{verb}", hum(s.adminActorVerb))
+	mux.Handle("GET /admin/audit", hum(s.adminAudit))
+	mux.Handle("GET /admin/stats", hum(s.adminStats))
+	mux.Handle("GET /admin/version", hum(s.adminVersion))
+
+	for _, f := range s.extra {
+		f(mux)
+	}
 	return s.logRequests(mux)
+}
+
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.st.Ping(ctx); err != nil {
+		writeProblem(w, http.StatusServiceUnavailable, "not-ready", "database: "+err.Error())
+		return
+	}
+	if s.cfg.Ready != nil {
+		if err := s.cfg.Ready(ctx); err != nil {
+			writeProblem(w, http.StatusServiceUnavailable, "not-ready", err.Error())
+			return
+		}
+	}
+	_, _ = io.WriteString(w, "ready\n")
 }
 
 func (s *Server) logRequests(next http.Handler) http.Handler {
@@ -85,9 +226,15 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		sw := &statusWriter{ResponseWriter: w, status: 200}
 		r = r.WithContext(s.cfg.Logger.WithContext(r.Context()))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "no-store")
+		if w.Header().Get("Cache-Control") == "" {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(sw, r)
-		s.cfg.Logger.Debug().Str("method", r.Method).Str("path", r.URL.Path).Int("status", sw.status).
+		ev := s.cfg.Logger.Debug()
+		if sw.status == http.StatusUnauthorized || sw.status == http.StatusForbidden {
+			ev = s.cfg.Logger.Info().Str("event", "auth.denied")
+		}
+		ev.Str("method", r.Method).Str("path", r.URL.Path).Int("status", sw.status).
 			Dur("dur", time.Since(start)).Msg("http")
 	})
 }
@@ -99,8 +246,27 @@ type statusWriter struct {
 
 func (w *statusWriter) WriteHeader(code int) { w.status = code; w.ResponseWriter.WriteHeader(code) }
 
-// authed requires a bearer token of one of kinds.
-func (s *Server) authed(h http.HandlerFunc, kinds ...auth.Kind) http.Handler {
+// Flush supports streaming handlers.
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap exposes the underlying writer to http.ResponseController.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (s *Server) kinds(kinds ...auth.Kind) func(http.HandlerFunc) http.Handler {
+	return func(h http.HandlerFunc) http.Handler { return s.authed(h, false, kinds...) }
+}
+
+// Authed wraps h with bearer-token authentication for the given kinds;
+// pending principals are refused unless allowPending.
+func (s *Server) Authed(h http.HandlerFunc, allowPending bool, kinds ...auth.Kind) http.Handler {
+	return s.authed(h, allowPending, kinds...)
+}
+
+func (s *Server) authed(h http.HandlerFunc, allowPending bool, kinds ...auth.Kind) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok {
@@ -114,17 +280,35 @@ func (s *Server) authed(h http.HandlerFunc, kinds ...auth.Kind) http.Handler {
 			writeProblem(w, http.StatusUnauthorized, "unauthorized", "")
 			return
 		}
-		allowed := false
-		for _, k := range kinds {
-			allowed = allowed || p.Kind == k
-		}
-		if !allowed {
+		if !slices.Contains(kinds, p.Kind) {
 			writeProblem(w, http.StatusForbidden, "forbidden", fmt.Sprintf("not available to %s tokens", p.Kind))
+			return
+		}
+		if !p.Active() && !allowPending {
+			writeProblem(w, http.StatusForbidden, "pending-approval", "an admin has not approved this account yet")
 			return
 		}
 		h(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, p)))
 	})
 }
+
+// ClientIP returns the rate-limit key for r.
+func (s *Server) ClientIP(r *http.Request) string {
+	if s.cfg.TrustProxy {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			return strings.TrimSpace(first)
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// AllowRegistration rate-limits self-registration by source IP.
+func (s *Server) AllowRegistration(r *http.Request) bool { return s.register.allow(s.ClientIP(r)) }
 
 func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
@@ -136,97 +320,17 @@ func readJSON(w http.ResponseWriter, r *http.Request, into any) bool {
 	return true
 }
 
+// ReadJSON decodes a strict JSON body or writes a 400.
+func ReadJSON(w http.ResponseWriter, r *http.Request, into any) bool { return readJSON(w, r, into) }
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// RequestDoc is the API form of a request: the store document plus its URL
-// and the server's clock (spec §6.1).
-type RequestDoc struct {
-	store.Request
-	URL        string    `json:"url"`
-	ServerTime time.Time `json:"server_time"`
-}
-
-func (s *Server) doc(r store.Request) RequestDoc {
-	return RequestDoc{Request: r, URL: s.cfg.PublicURL + "/r/" + r.ID, ServerTime: s.st.Now()}
-}
-
-func (s *Server) docs(rs []store.Request) []RequestDoc {
-	out := make([]RequestDoc, len(rs))
-	for i, r := range rs {
-		out[i] = s.doc(r)
-	}
-	return out
-}
-
-func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) {
-	p := principal(r)
-	var nr store.NewRequest
-	if !readJSON(w, r, &nr) {
-		return
-	}
-	req, replayed, err := s.st.CreateRequest(r.Context(), p.ID, nr, r.Header.Get("Idempotency-Key"))
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	w.Header().Set("Location", "/request/"+req.ID)
-	if replayed {
-		writeJSON(w, http.StatusOK, s.doc(req))
-		return
-	}
-	keys := []string{}
-	for _, st := range req.Seats {
-		keys = append(keys, "actor:"+st.Assignee.ID)
-	}
-	s.hub.notify(keys...)
-	writeJSON(w, http.StatusCreated, s.doc(req))
-}
-
-func (s *Server) listRequests(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	rs, err := s.st.ListRequests(r.Context(), principal(r).ID, q.Get("state"), q.Get("cursor"), limit)
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	resp := map[string]any{"requests": s.docs(rs)}
-	if len(rs) > 0 && len(rs) == effectiveLimit(limit) {
-		resp["next_cursor"] = rs[len(rs)-1].ID
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func effectiveLimit(n int) int {
-	if n <= 0 || n > 100 {
-		return 50
-	}
-	return n
-}
-
-// visible loads a request and checks the caller may see it (spec §5.4).
-// Anything else is ErrNotFound.
-func (s *Server) visible(ctx context.Context, p store.Principal, id string) (store.Request, error) {
-	req, err := s.st.Request(ctx, id)
-	if err != nil {
-		return store.Request{}, err
-	}
-	switch p.Kind {
-	case auth.KindClient:
-		if req.Client.ID == p.ID {
-			return req, nil
-		}
-	case auth.KindHuman, auth.KindAgent:
-		if req.CanSee(p.ID) {
-			return req, nil
-		}
-	}
-	return store.Request{}, store.ErrNotFound
-}
+// WriteJSON writes v with status.
+func WriteJSON(w http.ResponseWriter, status int, v any) { writeJSON(w, status, v) }
 
 func parseWait(w http.ResponseWriter, r *http.Request) (time.Duration, bool) {
 	v := r.URL.Query().Get("wait")
@@ -241,174 +345,49 @@ func parseWait(w http.ResponseWriter, r *http.Request) (time.Duration, bool) {
 	return min(d, MaxWait), true
 }
 
-func (s *Server) getRequest(w http.ResponseWriter, r *http.Request) {
-	p, id := principal(r), r.PathValue("id")
-	wait, ok := parseWait(w, r)
-	if !ok {
-		return
-	}
-	after := 0
-	if v := r.URL.Query().Get("after_revision"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 0 {
-			writeProblem(w, http.StatusBadRequest, "bad-request", "after_revision must be a non-negative integer")
-			return
-		}
-		after = n
-	}
-	ch, cancel := s.hub.subscribe("req:" + id)
-	defer cancel()
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
-	for {
-		req, err := s.visible(r.Context(), p, id)
-		if err != nil {
-			writeErr(w, r, err)
-			return
-		}
-		if wait == 0 || req.Revision > after || req.Terminal() {
-			writeJSON(w, http.StatusOK, s.doc(req))
-			return
-		}
-		select {
-		case <-ch:
-		case <-deadline.C:
-			wait = 0
-		case <-r.Context().Done():
-			return
-		}
-	}
+// ParseWait reads ?wait=, capped at MaxWait.
+func ParseWait(w http.ResponseWriter, r *http.Request) (time.Duration, bool) { return parseWait(w, r) }
+
+func queryInt(r *http.Request, name string) int {
+	n, _ := strconv.Atoi(r.URL.Query().Get(name))
+	return n
 }
 
-type closeBody struct {
-	ActedOn *int   `json:"acted_on,omitempty"`
-	Note    string `json:"note,omitempty"`
-}
-
-func (s *Server) withdraw(w http.ResponseWriter, r *http.Request) {
-	var b closeBody
-	if r.ContentLength != 0 && !readJSON(w, r, &b) {
-		return
-	}
-	req, err := s.st.Withdraw(r.Context(), principal(r).ID, r.PathValue("id"), b.Note)
-	s.after(w, r, req, err)
-}
-
-func (s *Server) closeRequest(w http.ResponseWriter, r *http.Request) {
-	var b closeBody
-	if r.ContentLength != 0 && !readJSON(w, r, &b) {
-		return
-	}
-	req, err := s.st.CloseRequest(r.Context(), principal(r).ID, r.PathValue("id"), b.ActedOn, b.Note)
-	s.after(w, r, req, err)
-}
-
-// after writes a changed request and wakes its waiters.
-func (s *Server) after(w http.ResponseWriter, r *http.Request, req store.Request, err error) {
-	if err != nil {
-		writeErr(w, r, err)
-		return
-	}
-	s.hub.notify("req:" + req.ID)
-	writeJSON(w, http.StatusOK, s.doc(req))
-}
-
-// VoteBody is the body of POST /request/{id}/vote (spec §6.2).
-type VoteBody struct {
-	Choice          string       `json:"choice"` // approve | reject
-	Scope           scope.Values `json:"scope,omitempty"`
-	Duration        string       `json:"duration,omitempty"` // "1h"; "0" ends an approval now
-	Note            string       `json:"note,omitempty"`
-	ExpectedVoteRev int          `json:"expected_vote_rev"`
-}
-
-func (s *Server) vote(w http.ResponseWriter, r *http.Request) {
-	p, id := principal(r), r.PathValue("id")
-	var b VoteBody
-	if !readJSON(w, r, &b) {
-		return
-	}
-	in := store.VoteInput{RequestID: id, ActorID: p.ID, Scope: b.Scope, Note: b.Note, ExpectedRev: b.ExpectedVoteRev}
-	switch b.Choice {
-	case "approve":
-		in.Approve = true
-	case "reject":
-	default:
-		writeProblem(w, http.StatusUnprocessableEntity, "invalid", `choice must be "approve" or "reject"`)
-		return
-	}
-	if b.Duration != "" {
-		d, err := time.ParseDuration(b.Duration)
-		if err != nil {
-			writeProblem(w, http.StatusUnprocessableEntity, "invalid", "duration must be a duration such as 1h")
-			return
-		}
-		if d == 0 {
-			in.EndNow = true
-		} else {
-			in.Duration = &d
-		}
-	}
-	req, err := s.st.Vote(r.Context(), in)
-	s.after(w, r, req, err)
-}
-
-func (s *Server) me(w http.ResponseWriter, r *http.Request) {
-	p := principal(r)
-	writeJSON(w, http.StatusOK, map[string]any{"id": p.ID, "kind": p.Kind, "name": p.Name})
-}
-
-func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
-	p := principal(r)
-	wait, ok := parseWait(w, r)
-	if !ok {
-		return
-	}
-	ch, cancel := s.hub.subscribe("actor:" + p.ID)
-	defer cancel()
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
-	for {
-		rs, err := s.st.Inbox(r.Context(), p.ID)
-		if err != nil {
-			writeErr(w, r, err)
-			return
-		}
-		if len(rs) > 0 || wait == 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"requests": s.docs(rs)})
-			return
-		}
-		select {
-		case <-ch:
-		case <-deadline.C:
-			wait = 0
-		case <-r.Context().Done():
-			return
-		}
-	}
-}
-
-// RunTimers runs expiry and lapse until ctx ends.
+// RunTimers runs expiry, lapse, auto-close and pruning until ctx ends.
 func (s *Server) RunTimers(ctx context.Context) {
 	t := time.NewTicker(s.cfg.TimerInterval)
 	defer t.Stop()
+	slow := time.NewTicker(time.Hour)
+	defer slow.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			s.Tick(ctx)
+		case <-slow.C:
+			s.SlowTick(ctx)
 		}
 	}
 }
 
-// Tick runs expiry and lapse once and wakes waiters on changed requests.
+// Tick runs expiry and lapse once.
 func (s *Server) Tick(ctx context.Context) {
-	ids, err := s.st.RunTimers(ctx)
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if _, err := s.st.RunTimers(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		s.cfg.Logger.Error().Err(err).Msg("timers")
 	}
-	for _, id := range ids {
-		s.hub.notify("req:" + id)
+}
+
+// SlowTick runs auto-close and pruning once.
+func (s *Server) SlowTick(ctx context.Context) {
+	if n, err := s.st.AutoClose(ctx, s.cfg.AutoCloseAfter); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("auto-close")
+	} else if n > 0 {
+		s.cfg.Logger.Info().Int("closed", n).Msg("auto-closed resolved requests")
+	}
+	if n, err := s.st.PruneActors(ctx, s.cfg.PendingActorTTL); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("prune actors")
+	} else if n > 0 {
+		s.cfg.Logger.Info().Int("pruned", n).Msg("pruned pending actors")
 	}
 }

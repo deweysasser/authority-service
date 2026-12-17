@@ -43,6 +43,10 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		{store.ErrClosed, http.StatusConflict, "closed"},
 		{store.ErrConflict, http.StatusConflict, "conflict"},
 		{store.ErrForbidden, http.StatusForbidden, "forbidden"},
+		{store.ErrAlreadySeated, http.StatusUnprocessableEntity, "already-seated"},
+		{store.ErrDelegationCycle, http.StatusUnprocessableEntity, "delegation-cycle"},
+		{store.ErrNotEnoughApprovers, http.StatusUnprocessableEntity, "not-enough-approvers"},
+		{store.ErrStepUp, http.StatusUnauthorized, "step-up-required"},
 	} {
 		if errors.Is(err, c.target) {
 			detail := err.Error()

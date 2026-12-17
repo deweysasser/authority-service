@@ -277,3 +277,10 @@ func TestInboxLongPollWakesOnCreate(t *testing.T) {
 		t.Fatal("inbox long-poll did not wake")
 	}
 }
+
+func httpGet(t *testing.T, h http.Handler) io.Reader {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	return rec.Body
+}
