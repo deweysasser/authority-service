@@ -158,7 +158,6 @@ type hookFake struct {
 	fail   int
 	bodies [][]byte
 	heads  []http.Header
-	secret string
 }
 
 func (h *hookFake) handler(w http.ResponseWriter, r *http.Request) {

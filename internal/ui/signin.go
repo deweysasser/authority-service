@@ -343,16 +343,16 @@ func (u *UI) recordEvidenceVote(r *http.Request, actorID string, p flowPayload, 
 	var need *store.EvidenceNeeded
 	switch {
 	case errors.As(err, &need):
-		return errors.New("Your vote changed since you signed in. Review it and vote again.")
+		return &uiError{http.StatusConflict, "Your vote changed since you signed in. Review it and vote again."}
 	case errors.Is(err, store.ErrVoteConflict):
-		return errors.New("Someone else changed this seat's vote while you were signing in. Review it and vote again.")
+		return &uiError{http.StatusConflict, "Someone else changed this seat's vote while you were signing in. Review it and vote again."}
 	case err != nil:
 		if isUserError(err) || errors.Is(err, store.ErrEvidence) || errors.Is(err, store.ErrClosed) ||
 			errors.Is(err, scope.ErrWidened) || errors.Is(err, scope.ErrDurationTooLong) {
 			return err
 		}
 		u.log.Error().Err(err).Msg("evidence vote")
-		return errors.New("Your vote could not be recorded. Try again.")
+		return &uiError{http.StatusInternalServerError, "Your vote could not be recorded. Try again."}
 	}
 	return nil
 }

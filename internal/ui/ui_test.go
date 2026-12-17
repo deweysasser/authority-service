@@ -3,6 +3,8 @@ package ui
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -398,4 +400,12 @@ func TestLoginCSRFRefused(t *testing.T) {
 	code, body, _ := e.get(e.browser(), strings.TrimPrefix(cb, e.base))
 	assert.Equal(t, http.StatusForbidden, code)
 	assert.Contains(t, body, "started in another browser")
+}
+
+// TestVendoredHTMX pins the embedded htmx to the release it claims to be.
+func TestVendoredHTMX(t *testing.T) {
+	b, err := staticFS.ReadFile("static/htmx.min.js")
+	require.NoError(t, err)
+	sum := sha256.Sum256(b)
+	assert.Equal(t, htmxSHA256, hex.EncodeToString(sum[:]), "htmx %s", htmxVersion)
 }

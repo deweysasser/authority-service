@@ -65,7 +65,7 @@ func TestCallbacksAPIAndUnsubscribe(t *testing.T) {
 
 	k, _ := seal.New([]byte(strings.Repeat("k", 32)))
 	e.srv.st.SetSealer(k)
-	code, doc = e.do("PUT", "/clients/broker/callbacks", e.bob, map[string]any{"allow": []string{"https://broker.example/hooks/"}})
+	code, _ = e.do("PUT", "/clients/broker/callbacks", e.bob, map[string]any{"allow": []string{"https://broker.example/hooks/"}})
 	assert.Equal(t, http.StatusNotFound, code, "not bob's client")
 	code, doc = e.do("PUT", "/clients/broker/callbacks", e.alice, map[string]any{"allow": []string{"https://broker.example/hooks/"}})
 	require.Equal(t, http.StatusOK, code, "%v", doc)

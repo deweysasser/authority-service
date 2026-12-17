@@ -596,10 +596,7 @@ func (u *UI) handleExecutorVerb(w http.ResponseWriter, r *http.Request, rc *reqC
 	}
 	var groups []string
 	if r.PostFormValue("groups") != "" || r.PostFormValue("verb") == "groups" {
-		groups = []string{}
-		for _, g := range strings.FieldsFunc(r.PostFormValue("groups"), func(c rune) bool { return c == ',' || c == ' ' }) {
-			groups = append(groups, g)
-		}
+		groups = append([]string{}, strings.FieldsFunc(r.PostFormValue("groups"), func(c rune) bool { return c == ',' || c == ' ' })...)
 	}
 	if _, err := u.st.SetExecutor(r.Context(), rc.P.By(), r.PathValue("id"), r.PostFormValue("verb"), groups); err != nil {
 		if isUserError(err) {
