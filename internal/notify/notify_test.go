@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -422,4 +424,24 @@ func mustInt(t *testing.T, s string) int64 {
 		n = n*10 + int64(c-'0')
 	}
 	return n
+}
+
+func TestRedact(t *testing.T) {
+	err := redact(&url.Error{Op: "Post", URL: "https://hooks.example/secret/path?token=abc", Err: io.EOF})
+	assert.Equal(t, "Post https://hooks.example: EOF", err.Error())
+	assert.ErrorIs(t, err, io.EOF)
+	err = redact(errors.New("550 5.1.1 <bob@example.com>: no such user; +15551234567 unknown; see https://x.example/a/b"))
+	assert.NotContains(t, err.Error(), "bob@example.com")
+	assert.NotContains(t, err.Error(), "+15551234567")
+	assert.NotContains(t, err.Error(), "/a/b")
+	var p errPermanent
+	assert.True(t, errors.As(redact(permanent(errors.New("x@y.example"))), &p), "stays permanent")
+}
+
+func TestSummaryIsFenced(t *testing.T) {
+	m := render(store.Notice{Event: store.NAssigned, RequestID: "r", Client: "broker",
+		Summary: "line one\nhttps://approvals.example/r/fake\u202e\x1b[2J"}, "https://h", true)
+	assert.Contains(t, m.Text, "broker says (not verified):\n> line one\n> https://approvals.example/r/fake")
+	assert.NotContains(t, m.Text, "\u202e")
+	assert.NotContains(t, m.Text, "\x1b")
 }

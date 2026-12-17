@@ -16,17 +16,38 @@ type Message struct {
 	URL     string // the approval page (or the page the notice is about)
 }
 
-// clean strips control characters (header injection, terminal escapes).
+// clean strips control and format characters (header injection, terminal
+// escapes, bidi overrides) and folds line breaks to spaces.
 func clean(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return ' '
 		}
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+		if unsafeRune(r) {
 			return -1
 		}
 		return r
 	}, s)
+}
+
+// cleanLines is clean that keeps line breaks.
+func cleanLines(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' {
+			return r
+		}
+		if r == '\t' {
+			return ' '
+		}
+		if unsafeRune(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func unsafeRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
 }
 
 func headline(n store.Notice) string {
@@ -125,7 +146,11 @@ func render(n store.Notice, publicURL string, includeSummary bool) Message {
 		b.WriteString("Note: " + clean(n.Note) + "\n")
 	}
 	if includeSummary && n.Summary != "" {
-		b.WriteString("\n" + strings.TrimSpace(n.Summary) + "\n")
+		// The asker's words, fenced off from the service's own text.
+		b.WriteString("\n" + clean(n.Client) + " says (not verified):\n")
+		for _, l := range strings.Split(strings.TrimSpace(cleanLines(n.Summary)), "\n") {
+			b.WriteString("> " + l + "\n")
+		}
 	}
 	b.WriteString("\n" + m.URL + "\n")
 	m.Text = b.String()

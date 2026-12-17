@@ -152,7 +152,7 @@ func (d *Dispatcher) handle(ctx context.Context, it store.OutboxItem) {
 	if it.Channel != nil {
 		kind = it.Channel.Kind
 	}
-	err := d.deliver(ctx, it, log)
+	err := redact(d.deliver(ctx, it, log))
 	now := d.cfg.Now()
 	var defer_ deferUntil
 	switch {
