@@ -305,6 +305,9 @@ func (s *Store) ClaimTask(ctx context.Context, executorID, version string, insta
 				return err
 			}
 			t.Scope, t.ValidUntil = req.Result.Scope, req.Result.ValidUntil
+			if err := attachEvidence(ctx, tx, &t, &req); err != nil {
+				return err
+			}
 			t.PublicKey = workflow.String(req.Result.Scope, PublicKeyField)
 			if t.PublicKey == "" {
 				for _, f := range req.Scope.Fields {
@@ -796,4 +799,42 @@ func (s *Store) GrantAlarms(ctx context.Context) ([]GrantAlarm, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// attachEvidence gives a grant or update task of an evidence instance the
+// request's scope declaration and the current approving votes' evidence,
+// for the executor to verify (spec §9.6).
+func attachEvidence(ctx context.Context, tx *sql.Tx, t *workflow.Task, req *Request) error {
+	var limitsJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT limits FROM workflow_instances WHERE name = ?`, t.Instance).Scan(&limitsJSON); err != nil {
+		return err
+	}
+	var limits InstanceLimits
+	_ = json.Unmarshal([]byte(limitsJSON), &limits)
+	if limits.Evidence != workflow.EvidenceOIDC {
+		return nil
+	}
+	schema := req.Scope
+	t.Schema = &schema
+	rows, err := tx.QueryContext(ctx, `SELECT v.seat_no, v.vote_rev, v.scope, COALESCE(v.valid_until - v.at, 0), v.evidence
+		FROM votes v WHERE v.request_id = ? AND v.approve = 1 AND v.evidence IS NOT NULL
+		  AND v.vote_rev = (SELECT max(w.vote_rev) FROM votes w WHERE w.request_id = v.request_id AND w.seat_no = v.seat_no)
+		ORDER BY v.seat_no`, req.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	t.Evidence = []workflow.Evidence{}
+	for rows.Next() {
+		var e workflow.Evidence
+		var sc string
+		if err := rows.Scan(&e.Seat, &e.VoteRev, &sc, &e.DurationMS, &e.Token); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(sc), &e.Scope); err != nil {
+			return err
+		}
+		t.Evidence = append(t.Evidence, e)
+	}
+	return rows.Err()
 }

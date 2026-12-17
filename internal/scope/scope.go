@@ -400,6 +400,62 @@ func (s Schema) Intersect(a, b Values) Values {
 	return out
 }
 
+// Covers reports whether inner is within outer for every field: a subset,
+// a level no higher, a number no larger, a flag only if outer's is set, and
+// equal text. Both are complete granted scopes; min_items is not checked.
+func (s Schema) Covers(outer, inner Values) bool {
+	for i := range s.Fields {
+		f := &s.Fields[i]
+		ov, iv := outer[f.Name], inner[f.Name]
+		if ov == nil || iv == nil {
+			return false
+		}
+		switch f.Type {
+		case TypeSet:
+			oi, err1 := f.decodeSet(ov)
+			ii, err2 := f.decodeSet(iv)
+			if err1 != nil || err2 != nil {
+				return false
+			}
+			for _, n := range ii {
+				if !slices.Contains(oi, n) {
+					return false
+				}
+			}
+		case TypeLevel:
+			ol, err1 := f.decodeLevel(ov)
+			il, err2 := f.decodeLevel(iv)
+			if err1 != nil || err2 != nil || il > ol {
+				return false
+			}
+		case TypeNumber:
+			on, err1 := decodeNumber(ov)
+			in, err2 := decodeNumber(iv)
+			if err1 != nil || err2 != nil || in > on {
+				return false
+			}
+		case TypeFlag:
+			of, err1 := decodeFlag(ov)
+			inf, err2 := decodeFlag(iv)
+			if err1 != nil || err2 != nil || (inf && !of) {
+				return false
+			}
+		default:
+			ot, err1 := decodeText(ov)
+			it, err2 := decodeText(iv)
+			if err1 != nil || err2 != nil || ot != it {
+				return false
+			}
+		}
+	}
+	for name := range inner {
+		if !slices.ContainsFunc(s.Fields, func(f Field) bool { return f.Name == name }) {
+			return false
+		}
+	}
+	return true
+}
+
 // Duration is a time.Duration that marshals as a Go duration string ("4h").
 type Duration time.Duration
 

@@ -260,6 +260,12 @@ func (s *Server) vote(w http.ResponseWriter, r *http.Request) {
 			err.Error()+"; vote on the approval page, or run `approval login` again")
 		return
 	}
+	if errors.Is(err, store.ErrEvidence) {
+		w.Header().Set("Location", s.RequestURL(id))
+		writeProblem(w, http.StatusUnauthorized, "verified-vote-required",
+			"this workflow needs a verified approval: vote on the approval page")
+		return
+	}
 	s.reply(w, r, req, err)
 }
 

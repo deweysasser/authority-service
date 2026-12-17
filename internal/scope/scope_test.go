@@ -3,6 +3,7 @@ package scope
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -203,4 +204,32 @@ func TestDurationPolicy(t *testing.T) {
 
 	assert.Error(t, (&DurationPolicy{Required: true}).Validate(), "required needs a requested duration")
 	assert.Error(t, (&DurationPolicy{Requested: Duration(MaxDuration + time.Second)}).Validate())
+}
+
+func TestCovers(t *testing.T) {
+	s := Schema{Fields: []Field{
+		{Name: "hosts", Type: TypeSet, Items: []Item{{Key: "a"}, {Key: "b"}, {Key: "c"}}, Requested: json.RawMessage(`["a","b","c"]`)},
+		{Name: "acct", Type: TypeLevel, Values: []string{"app", "deploy", "root"}, Requested: json.RawMessage(`"root"`)},
+		{Name: "n", Type: TypeNumber, Requested: json.RawMessage(`5`)},
+		{Name: "rw", Type: TypeFlag, Requested: json.RawMessage(`true`)},
+		{Name: "key", Type: TypeText, Requested: json.RawMessage(`"k"`)},
+	}}
+	outer := Values{"hosts": json.RawMessage(`["a","b"]`), "acct": json.RawMessage(`"deploy"`), "n": json.RawMessage(`3`),
+		"rw": json.RawMessage(`false`), "key": json.RawMessage(`"k"`)}
+	assert.True(t, s.Covers(outer, outer))
+	in := Values{"hosts": json.RawMessage(`["b"]`), "acct": json.RawMessage(`"app"`), "n": json.RawMessage(`1`),
+		"rw": json.RawMessage(`false`), "key": json.RawMessage(`"k"`)}
+	assert.True(t, s.Covers(outer, in))
+	assert.False(t, s.Covers(in, outer))
+	for f, v := range map[string]string{"hosts": `["c"]`, "acct": `"root"`, "n": `4`, "rw": `true`, "key": `"other"`} {
+		w := maps.Clone(in)
+		w[f] = json.RawMessage(v)
+		assert.False(t, s.Covers(outer, w), f)
+	}
+	w := maps.Clone(in)
+	delete(w, "key")
+	assert.False(t, s.Covers(outer, w), "missing field")
+	w = maps.Clone(in)
+	w["extra"] = json.RawMessage(`1`)
+	assert.False(t, s.Covers(outer, w), "unknown field")
 }

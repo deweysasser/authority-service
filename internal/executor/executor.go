@@ -39,6 +39,8 @@ type Executor struct {
 	id    string
 	state *State
 	locks map[string]*sync.Mutex
+
+	verifiers evidenceVerifiers
 }
 
 // New prepares an executor: it loads state, builds instances and learns
@@ -235,6 +237,15 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 		case cfg.MaxDuration > 0 && t.ValidUntil.Sub(now) > cfg.MaxDuration+skew:
 			return workflow.Outcome{}, workflow.Permanentf("validity %s is over this executor's limit of %s",
 				t.ValidUntil.Sub(now).Round(time.Second), cfg.MaxDuration)
+		}
+	}
+	if t.Kind != workflow.KindRevoke && cfg.Evidence != nil {
+		v, err := e.verifiers.get(ctx, cfg.Evidence)
+		if err != nil {
+			return workflow.Outcome{}, err // retryable: the IdP may be back soon
+		}
+		if err := verifyEvidence(ctx, v, cfg.Evidence, t); err != nil {
+			return workflow.Outcome{}, err
 		}
 	}
 	mu := e.locks[t.Instance]

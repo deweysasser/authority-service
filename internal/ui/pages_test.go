@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/deweysasser/approval-service/internal/auth/oidctest"
+	"github.com/deweysasser/approval-service/internal/executor"
 	"github.com/deweysasser/approval-service/internal/scope"
 	"github.com/deweysasser/approval-service/internal/store"
 	"github.com/deweysasser/approval-service/internal/workflow"
@@ -239,4 +241,66 @@ func mustActor(t *testing.T, e *uienv, name string) string {
 	a, err := e.st.ActorByName(context.Background(), name)
 	require.NoError(t, err)
 	return a.ID
+}
+
+// TestVerifiedApproval: on an evidence instance an approval goes through a
+// fresh IdP sign-in whose nonce is bound to the vote; the executor verifies
+// the token it gets with the task (spec §9.6).
+func TestVerifiedApproval(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	dana := e.browser()
+	e.signIn(dana)
+	e.idp.SetUser(oidctest.User{Subject: "erin", PreferredUsername: "erin", Groups: []string{"approvers"}})
+	erin := e.browser()
+	e.signIn(erin)
+	e.idp.SetUser(oidctest.User{Subject: "dana-sub", PreferredUsername: "dana", Groups: []string{"approvers"}})
+
+	alice, _ := e.st.ActorByName(ctx, "alice")
+	require.NoError(t, e.st.GrantRole(ctx, store.AdminCLI, alice.ID, store.RoleAdmin))
+	require.NoError(t, e.st.AcceptClient(ctx, store.AdminCLI, "dana", "broker"))
+	_, err := e.st.PutInstance(ctx, store.AdminCLI, "root-ssh", store.InstanceInput{Type: "ssh-ca", Group: "prod",
+		Limits: store.InstanceLimits{Evidence: "oidc"}})
+	require.NoError(t, err)
+	x, _, err := e.st.RegisterExecutor(ctx, "zone-a", "")
+	require.NoError(t, err)
+	_, err = e.st.SetExecutor(ctx, store.AdminCLI, x.ID, "approve", []string{"prod"})
+	require.NoError(t, err)
+	_, err = e.st.CreateStanding(ctx, store.Principal{Kind: "human", ID: alice.ID, Name: "alice"}, store.StandingInput{
+		Client: "broker", Key: "root-ssh", Panel: []string{"dana"}, Title: "Root SSH", Workflow: "root-ssh",
+		Requesters: &store.Requesters{Humans: []string{"*"}},
+		Duration:   &scope.DurationPolicy{Requested: scope.Duration(time.Hour), Required: true},
+		Scope: scope.Schema{Fields: []scope.Field{
+			{Name: "account", Type: scope.TypeLevel, Values: []string{"app", "root"}, Requested: raw("root")},
+			{Name: "public_key", Type: scope.TypeText, Requested: raw("")},
+		}}})
+	require.NoError(t, err)
+	code, page, u := e.post(erin, "/s/root-ssh/new", url.Values{"csrf": {csrfOf(t, mustGet(t, e, erin, "/s/root-ssh/new"))},
+		"public_key": {"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"},
+		"duration":   {"requested"}, "justification": {"OPS-10"}})
+	require.Equal(t, http.StatusOK, code, page)
+	id := strings.TrimPrefix(u.Path, "/r/")
+
+	page = mustGet(t, e, dana, "/r/"+id)
+	code, page, u = e.post(dana, "/r/"+id+"/vote", url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"},
+		"choice": {"approve"}, "duration": {"requested"}, "f.account": {"app"}})
+	require.Equal(t, http.StatusOK, code, page)
+	assert.Equal(t, "/r/"+id, u.Path)
+	assert.Equal(t, "login", e.idp.LastAuthorize.Get("prompt"), "a fresh sign-in for the vote")
+	assert.True(t, strings.HasPrefix(e.idp.LastAuthorize.Get("nonce"), "ae1."), "nonce bound to the vote")
+	req, err := e.st.Request(ctx, id)
+	require.NoError(t, err)
+	require.NotNil(t, req.Result)
+	assert.Equal(t, "approved", req.Result.Status)
+
+	task, err := e.st.ClaimTask(ctx, x.ID, "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.Len(t, task.Evidence, 1)
+	ev := &executor.EvidenceConfig{Issuer: e.idp.URL, ClientID: e.idp.ClientID}
+	require.NoError(t, executor.VerifyEvidence(ctx, ev, *task))
+	forged := *task
+	forged.Scope = maps.Clone(task.Scope)
+	forged.Scope["account"] = raw("root")
+	assert.Error(t, executor.VerifyEvidence(ctx, ev, forged), "the approver narrowed to app")
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"testing"
 	"time"
@@ -394,4 +395,53 @@ func TestRevokeAlarmWithoutExecutor(t *testing.T) {
 	f.clk.Add(DefaultRevokeAlertAfter + time.Second)
 	require.NoError(t, f.s.RunGrantTimers(ctx))
 	assert.Equal(t, workflow.StateRevokeFailed, f.grant(t, r.ID).State, "no executor came")
+}
+
+// TestEvidenceRequired: on an evidence instance a human approval needs an
+// ID token whose nonce is bound to exactly that vote; rejects don't.
+func TestEvidenceRequired(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	_, err := f.s.PutInstance(ctx, AdminCLI, "prod-ssh", InstanceInput{Type: "ssh-authorized-keys", Group: "prod",
+		Limits: InstanceLimits{MaxDuration: scope.Duration(8 * time.Hour), Evidence: "bogus"}})
+	assert.ErrorIs(t, err, ErrInvalid)
+	_, err = f.s.PutInstance(ctx, AdminCLI, "prod-ssh", InstanceInput{Type: "ssh-authorized-keys", Group: "prod",
+		Limits: InstanceLimits{MaxDuration: scope.Duration(8 * time.Hour), Evidence: workflow.EvidenceOIDC}})
+	require.NoError(t, err)
+	r := f.file(t)
+
+	in := VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true}
+	_, err = f.s.Vote(ctx, in)
+	var need *EvidenceNeeded
+	require.ErrorAs(t, err, &need)
+	assert.ErrorIs(t, err, ErrEvidence)
+	assert.Nil(t, f.claim(t), "nothing recorded")
+
+	jwt := func(nonce string) string {
+		p, _ := json.Marshal(map[string]string{"nonce": nonce})
+		return "e30." + base64.RawURLEncoding.EncodeToString(p) + ".sig"
+	}
+	// A token made for a different vote (here: a narrower one) is refused.
+	narrow := in
+	narrow.Scope = scope.Values{"account": raw("app")}
+	_, err = f.s.Vote(ctx, narrow)
+	require.ErrorAs(t, err, &need)
+	in.Evidence = jwt(need.Nonce)
+	_, err = f.s.Vote(ctx, in)
+	assert.ErrorIs(t, err, ErrEvidence)
+	assert.NotErrorAs(t, err, &need)
+
+	narrow.Evidence = jwt(need.Nonce)
+	_, err = f.s.Vote(ctx, narrow)
+	require.NoError(t, err)
+	task := f.claim(t)
+	require.NotNil(t, task)
+	require.Len(t, task.Evidence, 1)
+	assert.Equal(t, narrow.Evidence, task.Evidence[0].Token)
+	assert.Equal(t, time.Hour.Milliseconds(), task.Evidence[0].DurationMS)
+	require.NotNil(t, task.Schema)
+
+	// Rejects need none.
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.bob.ID})
+	require.NoError(t, err)
 }

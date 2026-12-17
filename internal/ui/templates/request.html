@@ -26,6 +26,7 @@
   <h2>{{if $p.MyVote}}Change your vote{{else}}Your vote{{end}}</h2>
   {{with $p.Error}}<p class="notice error" role="alert">{{.}}</p>{{end}}
   {{if $p.Form}}<p class="notice">Your vote was not recorded yet. Review it and submit again.</p>{{end}}
+  {{with $p.Workflow}}{{if .Limits.Evidence}}<p class="notice small">Approving asks you to sign in again: the sign-in is tied to this vote so the executor can check it was you.</p>{{end}}{{end}}
   {{if $p.StaleAuth}}<p class="notice small">Voting on this request needs a sign-in within the last {{dur $p.StepUp}}; you'll be asked to sign in again, and your choices will be kept.</p>{{end}}
   <form method="post" action="/r/{{$r.ID}}/vote">
     {{template "csrf" $.CSRF}}
@@ -141,5 +142,6 @@
 
 {{define "workflow"}}<code>{{.Name}}</code> <span class="muted">({{.Type}})</span>
   {{- if not .Caps.NativeExpiry}} · <span class="badge state-pending">no native expiry</span>{{end}}
+  {{- if .Limits.Evidence}} · <span class="badge state-approved">verified approvals</span>{{end}}
   {{- if eq .Caps.EarlyEnd "no"}} · <span class="badge prio-high">can't be ended early</span>{{else if eq .Caps.EarlyEnd "krl"}} · <span class="muted">ends early through a revocation list</span>{{end}}
 {{- end}}

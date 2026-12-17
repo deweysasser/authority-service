@@ -39,6 +39,9 @@ type Instance struct {
 // more up front.
 type InstanceLimits struct {
 	MaxDuration scope.Duration `json:"max_duration,omitempty"`
+	// Evidence "oidc": every human approval needs a fresh IdP sign-in
+	// bound to the vote, which executors verify (spec §9.6).
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // InstanceInput creates or replaces an instance.
@@ -76,6 +79,9 @@ func (s *Store) PutInstance(ctx context.Context, by By, name string, in Instance
 	default:
 		return Instance{}, invalid("early_end must be yes, krl or no")
 	}
+	if in.Limits.Evidence != "" && in.Limits.Evidence != workflow.EvidenceOIDC {
+		return Instance{}, invalid("evidence must be empty or %q", workflow.EvidenceOIDC)
+	}
 	if !nameRE.MatchString(in.Group) {
 		return Instance{}, invalid("executor_group %q must match %s", in.Group, nameRE)
 	}
@@ -99,7 +105,7 @@ func (s *Store) PutInstance(ctx context.Context, by By, name string, in Instance
 			return err
 		}
 		return s.audit(ctx, tx, by, "workflow.put", "workflow", name,
-			map[string]any{"type": in.Type, "group": in.Group})
+			map[string]any{"type": in.Type, "group": in.Group, "evidence": in.Limits.Evidence})
 	})
 	if err != nil {
 		return Instance{}, err

@@ -21,6 +21,9 @@ type voteForm struct {
 	Custom   string              `json:"custom"`
 	Note     string              `json:"note"`
 	Rev      int                 `json:"rev"`
+	// Err is why a vote recorded after a sign-in failed (shown with the
+	// restored form).
+	Err string `json:"err,omitempty"`
 }
 
 func parseVoteForm(r *http.Request) voteForm {
@@ -257,6 +260,9 @@ func (u *UI) loadPage(r *http.Request, rc *reqCtx, form *voteForm) (*requestPage
 		return nil, err
 	}
 	pg := &requestPage{R: req, Now: u.st.Now(), Form: form, ShowCode: true}
+	if form != nil && form.Err != "" {
+		pg.Error = form.Err
+	}
 	for i := range req.Seats {
 		s := &req.Seats[i]
 		if s.Assignee.ID == rc.P.ID {
@@ -322,7 +328,17 @@ func (u *UI) handleVote(w http.ResponseWriter, r *http.Request, rc *reqCtx) erro
 	}
 	at := rc.Sess.AuthTime
 	in.AuthTime, in.MaxAuthAge = &at, u.srv.MaxAuthAge()
-	if _, err = u.st.Vote(r.Context(), in); errors.Is(err, store.ErrStepUp) {
+	_, err = u.st.Vote(r.Context(), in)
+	var need *store.EvidenceNeeded
+	if errors.As(err, &need) {
+		// Verified approval: sign in again for this vote; the callback
+		// records it with the ID token as evidence (spec §9.6).
+		u.srv.Metrics().Inc("approval_step_up_total", "result", "evidence")
+		u.startSignIn(w, r, "/r/"+req.ID, flowPayload{MaxAge: evidenceAuthAge, Restore: &form, HumanID: rc.P.ID,
+			Evidence: true, Nonce: need.Nonce, RequestID: req.ID})
+		return nil
+	}
+	if errors.Is(err, store.ErrStepUp) {
 		u.srv.Metrics().Inc("approval_step_up_total", "result", "required")
 		u.startSignIn(w, r, "/r/"+req.ID, flowPayload{MaxAge: store.StepUpAge(&req, u.srv.MaxAuthAge()),
 			Restore: &form, HumanID: rc.P.ID})

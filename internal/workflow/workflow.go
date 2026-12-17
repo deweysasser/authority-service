@@ -70,7 +70,10 @@ type Task struct {
 	Requester  Requester       `json:"requester"`
 	PublicKey  string          `json:"public_key,omitempty"`
 	Installed  json.RawMessage `json:"installed,omitempty"` // the last outcome's record
-	ExpiresAt  time.Time       `json:"expires_at"`          // lease expiry
+	// Schema and Evidence: instances with evidence "oidc" only (spec §9.6).
+	Schema    *scope.Schema `json:"schema,omitempty"`
+	Evidence  []Evidence    `json:"evidence,omitempty"`
+	ExpiresAt time.Time     `json:"expires_at"` // lease expiry
 }
 
 // Outcome is what a grant or update produced.

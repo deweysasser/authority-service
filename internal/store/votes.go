@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/deweysasser/approval-service/internal/result"
 	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/approval-service/internal/workflow"
 )
 
 // VoteInput is one vote or vote change (spec §6.2).
@@ -37,6 +40,20 @@ type VoteInput struct {
 
 // ErrStepUp means the voter must sign in again before voting.
 var ErrStepUp = errors.New("step-up required")
+
+// ErrEvidence means the approval needs a sign-in made for this vote
+// (verified approvals, spec §9.6); only the approval page can do that.
+var ErrEvidence = errors.New("verified approval required")
+
+// EvidenceNeeded is returned by Vote for a human approval that needs
+// evidence and has none: sign in with Nonce, then vote again with the ID
+// token as VoteInput.Evidence.
+type EvidenceNeeded struct{ Nonce string }
+
+func (e *EvidenceNeeded) Error() string {
+	return "this workflow needs a verified approval: sign in again on the approval page to vote"
+}
+func (e *EvidenceNeeded) Unwrap() error { return ErrEvidence }
 
 // StepUpAge returns how recent a sign-in must be to vote on r, given the
 // server-wide maximum (0 = none). Zero means no limit.
@@ -122,6 +139,12 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 			}
 		} else if len(in.Scope) > 0 || in.Duration != nil || in.EndNow {
 			return invalid("a reject takes no scope or duration")
+		}
+
+		if in.Approve && !in.EndNow && actor == "human" {
+			if err := s.checkEvidence(ctx, tx, &req, seat.Seat, curRev+1, granted, until, now, in.Evidence); err != nil {
+				return err
+			}
 		}
 
 		var scopeJSON sql.NullString
@@ -409,4 +432,57 @@ func narrowedLabel(req *Request, in VoteInput, granted scope.Values, until *time
 		return "duration"
 	}
 	return "none"
+}
+
+// checkEvidence enforces verified approvals: with the request's workflow
+// instance requiring OIDC evidence, the vote's ID token must carry the
+// nonce bound to exactly this vote. The UI verified the token's signature
+// when it took it from the IdP; executors verify it again.
+func (s *Store) checkEvidence(ctx context.Context, tx *sql.Tx, req *Request, seat, rev int, granted scope.Values,
+	until *time.Time, now time.Time, token string) error {
+	id, ok, err := requestWorkflow(ctx, tx, req.ID)
+	if err != nil || !ok {
+		return err
+	}
+	var limitsJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT limits FROM workflow_instances WHERE id = ?`, id).Scan(&limitsJSON); err != nil {
+		return err
+	}
+	var limits InstanceLimits
+	_ = json.Unmarshal([]byte(limitsJSON), &limits)
+	if limits.Evidence != workflow.EvidenceOIDC {
+		return nil
+	}
+	b := workflow.Binding{RequestID: req.ID, Schema: req.Scope, Seat: seat, VoteRev: rev, Scope: granted}
+	if req.RequestedBy != nil {
+		b.Requester = req.RequestedBy.Name
+	}
+	if until != nil {
+		b.DurationMS = toMS(*until) - toMS(now)
+	}
+	nonce := b.Nonce()
+	if token == "" {
+		return &EvidenceNeeded{Nonce: nonce}
+	}
+	if got := tokenNonce(token); got == "" || got != nonce {
+		return fmt.Errorf("%w: the sign-in was made for a different vote; vote again", ErrEvidence)
+	}
+	return nil
+}
+
+// tokenNonce reads the nonce claim of a JWT without verifying it.
+func tokenNonce(tok string) string {
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.Unmarshal(payload, &c)
+	return c.Nonce
 }

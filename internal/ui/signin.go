@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/approval-service/internal/scope"
 	"github.com/deweysasser/approval-service/internal/server"
 	"github.com/deweysasser/approval-service/internal/store"
 )
@@ -23,7 +25,15 @@ type flowPayload struct {
 	// Restore is a vote form to put back after a step-up, for HumanID only.
 	Restore *voteForm `json:"restore,omitempty"`
 	HumanID string    `json:"human_id,omitempty"`
+	// Evidence: a verified approval. The sign-in is forced fresh with
+	// Nonce bound to the vote, which the callback records for RequestID.
+	Evidence  bool   `json:"evidence,omitempty"`
+	Nonce     string `json:"nonce,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
+
+// evidenceAuthAge is how fresh a verified approval's sign-in must be.
+const evidenceAuthAge = 5 * time.Minute
 
 // safeReturn keeps post-login redirects on this site: it rebuilds a
 // path-and-query from the parsed value and refuses anything with a scheme,
@@ -71,6 +81,9 @@ func (u *UI) startSignIn(w http.ResponseWriter, r *http.Request, returnTo string
 		return
 	}
 	state, nonce, verifier := auth.RandomString(24), auth.RandomString(24), auth.RandomString(48)
+	if p.Evidence {
+		nonce = p.Nonce
+	}
 	binding := auth.RandomString(24)
 	p.Binding = auth.HashToken(binding)
 	payload, _ := json.Marshal(p)
@@ -81,7 +94,7 @@ func (u *UI) startSignIn(w http.ResponseWriter, r *http.Request, returnTo string
 	}
 	http.SetCookie(w, &http.Cookie{Name: u.flowCookie(state), Value: binding, Path: "/", HttpOnly: true,
 		Secure: u.secure, SameSite: http.SameSiteLaxMode, MaxAge: int(store.FlowTTL.Seconds())})
-	http.Redirect(w, r, u.cfg.OIDC.AuthURL(state, nonce, verifier, p.MaxAge, false), http.StatusSeeOther)
+	http.Redirect(w, r, u.cfg.OIDC.AuthURL(state, nonce, verifier, p.MaxAge, p.Evidence), http.StatusSeeOther)
 }
 
 func (u *UI) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +167,15 @@ func (u *UI) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	u.setSessionCookie(w, tok, u.cfg.SessionTTL)
 	ret := flow.ReturnTo
+	if p.Evidence && p.Restore != nil && p.HumanID == actor.ID {
+		if err := u.recordEvidenceVote(r, actor.ID, p, id); err != nil {
+			p.Restore.Err = err.Error()
+		} else {
+			u.srv.Wake("req:" + p.RequestID)
+			http.Redirect(w, r, safeReturn(ret), http.StatusSeeOther)
+			return
+		}
+	}
 	if p.Restore != nil && p.HumanID == actor.ID {
 		// Put the vote form back: the human reviews and submits it again.
 		key := auth.RandomString(24)
@@ -296,4 +318,37 @@ func (u *UI) handleCLIToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server.WriteJSON(w, http.StatusOK, map[string]any{"token": tok, "expires_in": int(store.CLITokenTTL.Seconds())})
+}
+
+// recordEvidenceVote records a verified approval with the ID token the
+// IdP just issued for it. Store.Vote checks the token's nonce matches the
+// vote; the token's signature was verified by Exchange.
+func (u *UI) recordEvidenceVote(r *http.Request, actorID string, p flowPayload, id auth.Identity) error {
+	pr := store.Principal{Kind: "human", ID: actorID}
+	req, err := u.srv.Visible(r.Context(), pr, p.RequestID)
+	if err != nil {
+		return err
+	}
+	in, err := p.Restore.input(req, actorID)
+	if err != nil {
+		return err
+	}
+	at := id.AuthTime
+	in.AuthTime, in.MaxAuthAge, in.Evidence = &at, u.srv.MaxAuthAge(), id.RawIDToken
+	_, err = u.st.Vote(r.Context(), in)
+	var need *store.EvidenceNeeded
+	switch {
+	case errors.As(err, &need):
+		return errors.New("Your vote changed since you signed in. Review it and vote again.")
+	case errors.Is(err, store.ErrVoteConflict):
+		return errors.New("Someone else changed this seat's vote while you were signing in. Review it and vote again.")
+	case err != nil:
+		if isUserError(err) || errors.Is(err, store.ErrEvidence) || errors.Is(err, store.ErrClosed) ||
+			errors.Is(err, scope.ErrWidened) || errors.Is(err, scope.ErrDurationTooLong) {
+			return err
+		}
+		u.log.Error().Err(err).Msg("evidence vote")
+		return errors.New("Your vote could not be recorded. Try again.")
+	}
+	return nil
 }

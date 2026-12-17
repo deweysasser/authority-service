@@ -543,11 +543,15 @@ type WorkflowsPutCmd struct {
 	KRL          bool          `help:"ssh-ca: the executor publishes a KRL, so grants can end early"`
 	NativeExpiry bool          `help:"exec: the mechanism expires grants itself"`
 	EarlyEnd     string        `enum:"yes,krl,no," default:"" help:"exec: can grants end early (yes, krl, no)"`
+	Evidence     bool          `help:"Verified approvals: each human approval needs a fresh IdP sign-in the executor checks (configure evidence on the executor too)"`
 }
 
 // Run implements workflows put.
 func (c *WorkflowsPutCmd) Run(ctx context.Context) error {
 	in := store.InstanceInput{Type: c.Type, Group: c.Group, Limits: store.InstanceLimits{MaxDuration: scope.Duration(c.MaxDuration)}}
+	if c.Evidence {
+		in.Limits.Evidence = workflow.EvidenceOIDC
+	}
 	if c.KRL {
 		in.Config = json.RawMessage(`{"krl": true}`)
 	}

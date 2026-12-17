@@ -31,6 +31,9 @@ type InstanceConfig struct {
 	MaxDuration time.Duration `yaml:"max_duration"`
 	// Config is the type-specific section.
 	Config yaml.Node `yaml:"config"`
+	// Evidence, when set, makes the instance act only on approvals it
+	// verifies itself (spec §9.6), whatever the server says.
+	Evidence *EvidenceConfig `yaml:"evidence"`
 }
 
 // LoadConfig reads and checks a config file.
@@ -57,6 +60,9 @@ func LoadConfig(path string) (*Config, error) {
 		}
 		if _, ok := workflow.BuiltIn[in.Type]; !ok {
 			return nil, fmt.Errorf("instance %s: unknown type %q", name, in.Type)
+		}
+		if ev := in.Evidence; ev != nil && (ev.Issuer == "" || ev.ClientID == "") {
+			return nil, fmt.Errorf("instance %s: evidence needs issuer and client_id", name)
 		}
 	}
 	return &c, nil

@@ -49,6 +49,7 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		{store.ErrDelegationCycle, http.StatusUnprocessableEntity, "delegation-cycle"},
 		{store.ErrNotEnoughApprovers, http.StatusUnprocessableEntity, "not-enough-approvers"},
 		{store.ErrStepUp, http.StatusUnauthorized, "step-up-required"},
+		{store.ErrEvidence, http.StatusUnauthorized, "verified-vote-required"},
 		{store.ErrCallbackNotAllowed, http.StatusUnprocessableEntity, "callback-not-allowed"},
 		{seal.ErrNoKey, http.StatusUnprocessableEntity, "no-secret-key"},
 		{netguard.ErrBlocked, http.StatusUnprocessableEntity, "destination-not-allowed"},

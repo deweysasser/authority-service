@@ -27,10 +27,10 @@
 {{else}}<p class="muted">None registered. On the executor's host: <code>approval executor register --server … --name zone-a</code></p>{{end}}
 </section>
 <section class="card"><h2>Workflows</h2>
-{{if $d.Instances}}<table class="data"><thead><tr><th>Name</th><th>Type</th><th>Group</th><th>Expiry</th><th>Early end</th><th>Longest</th></tr></thead><tbody>
+{{if $d.Instances}}<table class="data"><thead><tr><th>Name</th><th>Type</th><th>Group</th><th>Expiry</th><th>Early end</th><th>Longest</th><th>Approvals</th></tr></thead><tbody>
 {{range $d.Instances}}<tr><td><code>{{.Name}}</code></td><td>{{.Type}}</td><td>{{.Group}}</td>
 <td>{{if .Caps.NativeExpiry}}native{{else}}executor and server only{{end}}</td><td>{{.Caps.EarlyEnd}}</td>
-<td>{{if .Limits.MaxDuration}}{{dur (durOf .Limits.MaxDuration)}}{{end}}</td></tr>{{end}}
+<td>{{if .Limits.MaxDuration}}{{dur (durOf .Limits.MaxDuration)}}{{end}}</td><td>{{if .Limits.Evidence}}verified ({{.Limits.Evidence}}){{else}}as recorded{{end}}</td></tr>{{end}}
 </tbody></table>
 {{else}}<p class="muted">None. <code>approval workflows put prod-ssh --type ssh-ca --group prod --max-duration 8h</code></p>{{end}}
 </section>
