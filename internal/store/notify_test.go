@@ -1,0 +1,257 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/approval-service/internal/seal"
+)
+
+func withSealer(t *testing.T, f *fixture) {
+	k, err := seal.New([]byte(strings.Repeat("k", 32)))
+	require.NoError(t, err)
+	f.s.SetSealer(k)
+}
+
+// verifiedSignal gives an actor a verified Signal channel.
+func verifiedSignal(t *testing.T, f *fixture, actorID, number string) Channel {
+	t.Helper()
+	ctx := context.Background()
+	c, _, err := f.s.CreateChannel(ctx, actorID, ChannelInput{Kind: ChanSignal, Address: number})
+	require.NoError(t, err)
+	items, err := f.s.ClaimOutbox(ctx, 100)
+	require.NoError(t, err)
+	var code string
+	for _, it := range items {
+		if it.Target == "verify" && it.Channel != nil && it.Channel.ID == c.ID {
+			var n Notice
+			require.NoError(t, json.Unmarshal(it.Body, &n))
+			code = n.Code
+		}
+		require.NoError(t, f.s.CompleteOutbox(ctx, it.ID))
+	}
+	require.Len(t, code, 6)
+	require.NoError(t, f.s.VerifyChannel(ctx, actorID, c.ID, code))
+	return c
+}
+
+func drain(t *testing.T, f *fixture) []OutboxItem {
+	t.Helper()
+	ctx := context.Background()
+	items, err := f.s.ClaimOutbox(ctx, 1000)
+	require.NoError(t, err)
+	for _, it := range items {
+		require.NoError(t, f.s.CompleteOutbox(ctx, it.ID))
+	}
+	return items
+}
+
+func events(items []OutboxItem) []string {
+	var out []string
+	for _, it := range items {
+		out = append(out, it.Target+":"+it.Event)
+	}
+	return out
+}
+
+func TestChannelVerification(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	c, _, err := f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234567"})
+	require.NoError(t, err)
+	assert.False(t, c.Verified)
+	_, _, err = f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "+15551234567"})
+	assert.ErrorIs(t, err, ErrConflict)
+	_, _, err = f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanSignal, Address: "555-1234"})
+	assert.ErrorIs(t, err, ErrInvalid)
+	_, _, err = f.s.CreateChannel(ctx, f.bob.ID, ChannelInput{Kind: ChanWebhook, Address: "https://hooks.example/x"})
+	assert.ErrorIs(t, err, ErrInvalid, "webhooks need a secret key")
+
+	for i := 0; i < MaxVerifyTries; i++ {
+		assert.ErrorIs(t, f.s.VerifyChannel(ctx, f.bob.ID, c.ID, "000000x"), ErrInvalid)
+	}
+	items := drain(t, f)
+	require.Len(t, items, 1)
+	var n Notice
+	require.NoError(t, json.Unmarshal(items[0].Body, &n))
+	assert.ErrorIs(t, f.s.VerifyChannel(ctx, f.bob.ID, c.ID, n.Code), ErrInvalid, "too many tries locks the code")
+	assert.ErrorIs(t, f.s.VerifyChannel(ctx, f.alice.ID, c.ID, n.Code), ErrNotFound, "not alice's channel")
+
+	require.NoError(t, f.s.ResendVerification(ctx, f.bob.ID, c.ID))
+	require.NoError(t, json.Unmarshal(drain(t, f)[0].Body, &n))
+	require.NoError(t, f.s.VerifyChannel(ctx, f.bob.ID, c.ID, n.Code))
+	cs, err := f.s.Channels(ctx, f.bob.ID)
+	require.NoError(t, err)
+	assert.True(t, cs[0].Verified)
+}
+
+func TestEmailAutoVerified(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	a, err := f.s.SignInHuman(ctx, SignIn{Issuer: "i", Subject: "s", Email: "dana@example.com", EmailVerified: true,
+		PreferredUsername: "dana", AutoApprove: true})
+	require.NoError(t, err)
+	c, _, err := f.s.CreateChannel(ctx, a.ID, ChannelInput{Kind: ChanEmail, Address: "dana@example.com"})
+	require.NoError(t, err)
+	assert.True(t, c.Verified, "the IdP-verified email needs no link")
+	c2, _, err := f.s.CreateChannel(ctx, a.ID, ChannelInput{Kind: ChanEmail, Address: "other@example.com"})
+	require.NoError(t, err)
+	assert.False(t, c2.Verified)
+}
+
+func TestNotificationPlan(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	verifiedSignal(t, f, f.bob.ID, "+15550000001")
+	verifiedSignal(t, f, f.carl.ID, "+15550000002")
+
+	nr := accessRequest("bob", "carl")
+	nr.Quorum = 1
+	noVeto := false
+	nr.Veto = &noVeto
+	req, _, err := f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	require.NoError(t, err)
+	items := drain(t, f)
+	assert.ElementsMatch(t, []string{"channel:assigned", "channel:assigned"}, events(items))
+	var n Notice
+	require.NoError(t, json.Unmarshal(items[0].Body, &n))
+	assert.Equal(t, req.Code, n.Code)
+	assert.Equal(t, "1 of 2", n.Needed)
+	assert.Equal(t, "4h0m0s", n.Duration)
+	assert.NotContains(t, string(items[0].Body), "db-1", "scope details are never sent")
+
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: req.ID, ActorID: f.bob.ID, Approve: true})
+	require.NoError(t, err)
+	items = drain(t, f)
+	assert.Equal(t, []string{"channel:resolved_without_you"}, events(items))
+	assert.Equal(t, f.carl.ID, items[0].ActorID)
+
+	// Reminders: none yet for a resolved request; lapsing fires once.
+	f.clk.Add(4*time.Hour - 10*time.Minute)
+	k, err := f.s.RunReminders(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, k)
+	items = drain(t, f)
+	assert.Equal(t, []string{"channel:lapsing"}, events(items))
+	assert.Equal(t, f.bob.ID, items[0].ActorID)
+	k, _ = f.s.RunReminders(ctx)
+	assert.Equal(t, 0, k, "once")
+}
+
+func TestReminders(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	verifiedSignal(t, f, f.bob.ID, "+15550000001")
+	nr := accessRequest("bob")
+	exp := f.clk.Now().Add(26 * time.Hour)
+	nr.ExpiresAt = &exp
+	_, _, err := f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	require.NoError(t, err)
+	drain(t, f)
+
+	k, _ := f.s.RunReminders(ctx)
+	assert.Equal(t, 0, k, "not yet")
+	f.clk.Add(time.Hour)
+	k, _ = f.s.RunReminders(ctx)
+	assert.Equal(t, 1, k)
+	k, _ = f.s.RunReminders(ctx)
+	assert.Equal(t, 0, k)
+	f.clk.Add(24 * time.Hour)
+	k, _ = f.s.RunReminders(ctx)
+	assert.Equal(t, 1, k, "daily")
+	f.clk.Add(50 * time.Minute) // 10 minutes before expiry
+	k, _ = f.s.RunReminders(ctx)
+	assert.Equal(t, 1, k, "before expiry")
+	items := drain(t, f)
+	assert.Equal(t, []string{"channel:reminder", "channel:reminder", "channel:reminder"}, events(items))
+}
+
+func TestMinPriorityAndSuspended(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	c := verifiedSignal(t, f, f.bob.ID, "+15550000001")
+	_, err := f.s.UpdateChannel(ctx, f.bob.ID, c.ID, ChannelInput{MinPriority: "high", Quiet: &Quiet{Start: "22:00", End: "07:00", TZ: "America/New_York"}})
+	require.NoError(t, err)
+	_, _, err = f.s.CreateRequest(ctx, f.client.ID, accessRequest("bob"), "")
+	require.NoError(t, err)
+	assert.Empty(t, drain(t, f), "normal priority below min_priority")
+	nr := accessRequest("bob")
+	nr.Priority = "high"
+	_, _, err = f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	require.NoError(t, err)
+	assert.Len(t, drain(t, f), 1)
+	cs, _ := f.s.Channels(ctx, f.bob.ID)
+	assert.Equal(t, &Quiet{Start: "22:00", End: "07:00", TZ: "America/New_York"}, cs[0].Quiet)
+}
+
+func TestCallbacks(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	nr := accessRequest("bob")
+	nr.Callback = "https://broker.example/hooks/approval"
+	_, _, err := f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	assert.ErrorIs(t, err, ErrCallbackNotAllowed, "no allowlist yet")
+
+	alice := Principal{Kind: auth.KindHuman, ID: f.alice.ID}
+	bob := Principal{Kind: auth.KindHuman, ID: f.bob.ID}
+	_, err = f.s.SetCallbacks(ctx, bob, "broker", []string{"https://broker.example/hooks/"}, false)
+	assert.ErrorIs(t, err, ErrNotFound, "only the owner")
+	_, err = f.s.SetCallbacks(ctx, alice, "broker", []string{"https://broker.example/hooks/"}, false)
+	assert.ErrorIs(t, err, seal.ErrNoKey)
+	withSealer(t, f)
+	_, err = f.s.SetCallbacks(ctx, alice, "broker", []string{"http://broker.example/"}, false)
+	assert.ErrorIs(t, err, ErrInvalid, "https only")
+	cfg, err := f.s.SetCallbacks(ctx, alice, "broker", []string{"https://broker.example/hooks/"}, false)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(cfg.Secret, "cbsec_"))
+	cfg2, err := f.s.SetCallbacks(ctx, alice, "broker", []string{"https://broker.example/hooks/"}, false)
+	require.NoError(t, err)
+	assert.Empty(t, cfg2.Secret, "shown once")
+
+	nr.Callback = "https://broker.example/hooksevil"
+	_, _, err = f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	assert.ErrorIs(t, err, ErrCallbackNotAllowed, "segment boundary")
+	nr.Callback = "https://broker.example/hooks/approval"
+	req, _, err := f.s.CreateRequest(ctx, f.client.ID, nr, "")
+	require.NoError(t, err)
+	drain(t, f)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: req.ID, ActorID: f.bob.ID, Approve: true})
+	require.NoError(t, err)
+	items := drain(t, f)
+	assert.Equal(t, []string{"callback:resolved"}, events(items))
+	tgt, err := f.s.CallbackFor(ctx, req.ID)
+	require.NoError(t, err)
+	assert.Equal(t, cfg.Secret, tgt.Secret)
+
+	// Narrowing the allowlist stops delivery of queued callbacks.
+	_, err = f.s.SetCallbacks(ctx, alice, "broker", []string{"https://elsewhere.example/"}, false)
+	require.NoError(t, err)
+	_, err = f.s.CallbackFor(ctx, req.ID)
+	assert.ErrorIs(t, err, ErrCallbackNotAllowed)
+}
+
+func TestCallbackMatches(t *testing.T) {
+	allow := []string{"https://a.example/hooks/", "https://b.example:8443/x"}
+	for u, want := range map[string]bool{
+		"https://a.example/hooks/1":      true,
+		"https://A.EXAMPLE/hooks/1":      true,
+		"https://a.example/hooksx":       false,
+		"https://a.example/other":        false,
+		"http://a.example/hooks/1":       false,
+		"https://a.example:444/hooks/1":  false,
+		"https://b.example:8443/x":       true,
+		"https://b.example:8443/x/y":     true,
+		"https://b.example/x":            false,
+		"https://u:p@a.example/hooks/1":  false,
+		"https://a.example/hooks/../etc": true, // the receiver's own path space
+	} {
+		assert.Equal(t, want, CallbackMatches(allow, u), u)
+	}
+}

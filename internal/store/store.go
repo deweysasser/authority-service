@@ -10,6 +10,8 @@
 package store
 
 import (
+	"github.com/deweysasser/approval-service/internal/seal"
+
 	"context"
 	"database/sql"
 	"embed"
@@ -65,6 +67,7 @@ type Store struct {
 	now  func() time.Time
 
 	workflowCheck WorkflowCheck
+	sealer        *seal.Sealer
 	executorAuth  func(ctx context.Context, id string) (name, state string, err error)
 	hooks         []TxHook
 	listeners     []func([]Event)
@@ -102,6 +105,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
 	s := &Store{w: w, now: cfg.Now, events: map[*sql.Tx][]Event{}}
+	s.hooks = append(s.hooks, s.planNotifications)
 	if err := s.migrate(ctx); err != nil {
 		_ = w.Close()
 		return nil, err

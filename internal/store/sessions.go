@@ -105,9 +105,9 @@ func (s *Store) SignInHuman(ctx context.Context, si SignIn) (Actor, error) {
 				}
 				name = fmt.Sprintf("%s-%d", base, i)
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO actors (id, kind, name, email, state, created_at, oidc_iss, oidc_sub,
-				display_name, claims, last_login_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-				id, "human", name, si.Email, state, now, si.Issuer, si.Subject, si.Name, claims, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors (id, kind, name, email, email_verified, state, created_at,
+				oidc_iss, oidc_sub, display_name, claims, last_login_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				id, "human", name, si.Email, si.EmailVerified, state, now, si.Issuer, si.Subject, si.Name, claims, now); err != nil {
 				return err
 			}
 			if err := s.audit(ctx, tx, System, "actor.register", "human", id,
@@ -117,8 +117,8 @@ func (s *Store) SignInHuman(ctx context.Context, si SignIn) (Actor, error) {
 		case err != nil:
 			return err
 		default:
-			if _, err := tx.ExecContext(ctx, `UPDATE actors SET email = ?, display_name = ?, claims = ?, last_login_at = ?
-				WHERE id = ?`, si.Email, si.Name, claims, now, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE actors SET email = ?, email_verified = ?, display_name = ?, claims = ?,
+				last_login_at = ? WHERE id = ?`, si.Email, si.EmailVerified, si.Name, claims, now, id); err != nil {
 				return err
 			}
 		}

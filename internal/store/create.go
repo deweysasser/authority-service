@@ -270,6 +270,14 @@ func (s *Store) create(ctx context.Context, a asker, nr NewRequest, idemKey stri
 	var id string
 	replayed := false
 	err := s.write(ctx, func(tx *sql.Tx) error {
+		if nr.Callback != "" {
+			if a.clientID == "" {
+				return invalid(`"callback" is for client requests; requesters wait on the request instead`)
+			}
+			if err := s.callbackAllowed(ctx, tx, a.clientID, nr.Callback); err != nil {
+				return err
+			}
+		}
 		var p plan
 		if nr.Standing != "" {
 			st, err := standingByKey(ctx, tx, nr.Standing)
