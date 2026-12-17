@@ -259,10 +259,13 @@ func (e *Executor) run(ctx context.Context, t workflow.Task) (workflow.Outcome, 
 		}
 		return out, nil
 	case workflow.KindRevoke:
-		if len(t.Installed) == 0 {
-			if g, ok := e.state.Get(t.GrantID); ok {
-				t.Installed = g.Installed
-			}
+		g, known := e.state.Get(t.GrantID)
+		if known && g.Instance != t.Instance {
+			return workflow.Outcome{}, workflow.Permanentf("grant %s belongs to instance %s here, not %s", t.GrantID,
+				g.Instance, t.Instance)
+		}
+		if len(t.Installed) == 0 && known {
+			t.Installed = g.Installed
 		}
 		if err := typ.Revoke(ctx, t); err != nil {
 			return workflow.Outcome{}, err
@@ -305,52 +308,65 @@ func (e *Executor) Reconcile(ctx context.Context) error {
 	}
 	var errs []error
 	for _, name := range e.instances() {
-		active := map[string]bool{}
-		now := e.o.Now()
-		path := fmt.Sprintf("/executor/%s/grants?instance=%s", url.PathEscape(e.id), url.QueryEscape(name))
-		err := e.o.API.All(ctx, path, func(raw json.RawMessage) error {
-			var page struct {
-				Grants []workflow.ActiveGrant `json:"grants"`
-			}
-			if err := json.Unmarshal(raw, &page); err != nil {
-				return err
-			}
-			for _, g := range page.Grants {
-				switch g.State {
-				case workflow.StateProvisioning, workflow.StateActive, workflow.StateUpdating:
-				default:
-					continue // failed or revoking: nothing should stay installed
-				}
-				if g.ValidUntil != nil && !g.ValidUntil.After(now) {
-					continue
-				}
-				active[g.GrantID] = true
-			}
-			return nil
-		})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: listing grants: %w", name, err))
-			continue
-		}
-		mu := e.locks[name]
-		mu.Lock()
-		removed, err := e.o.Types[name].Reconcile(ctx, active)
-		if err == nil {
-			for id, g := range e.state.Snapshot() {
-				if g.Instance == name && !active[id] {
-					err = errors.Join(err, e.state.Delete(id))
-				}
-			}
-		}
-		mu.Unlock()
-		if err != nil {
+		if err := e.reconcileInstance(ctx, name); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
-			continue
-		}
-		if len(removed) > 0 {
-			e.o.Log.Warn().Str("event", "grant.reconcile").Str("instance", name).Strs("removed", removed).
-				Msg("removed grants with no active approval")
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// reconcileInstance holds the instance lock from listing to removal, so a
+// grant installed meanwhile can't be mistaken for an orphan.
+func (e *Executor) reconcileInstance(ctx context.Context, name string) error {
+	mu := e.locks[name]
+	mu.Lock()
+	defer mu.Unlock()
+	active := map[string]bool{}
+	now := e.o.Now()
+	path := fmt.Sprintf("/executor/%s/grants?instance=%s", url.PathEscape(e.id), url.QueryEscape(name))
+	err := e.o.API.All(ctx, path, func(raw json.RawMessage) error {
+		var page struct {
+			Grants []workflow.ActiveGrant `json:"grants"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return err
+		}
+		for _, g := range page.Grants {
+			switch g.State {
+			case workflow.StateProvisioning, workflow.StateActive, workflow.StateUpdating:
+			default:
+				continue // failed or revoking: nothing should stay installed
+			}
+			if g.ValidUntil != nil && !g.ValidUntil.After(now) {
+				continue
+			}
+			active[g.GrantID] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("listing grants: %w", err)
+	}
+	removed, err := e.o.Types[name].Reconcile(ctx, active)
+	if err != nil {
+		return err
+	}
+	// Forget local records only for what reconcile removed; any other
+	// record keeps its deadline (an expired one is the deadline loop's).
+	gone := map[string]bool{}
+	for _, id := range removed {
+		gone[id] = true
+	}
+	for id, g := range e.state.Snapshot() {
+		if g.Instance == name && gone[id] {
+			if err := e.state.Delete(id); err != nil {
+				return err
+			}
+		}
+	}
+	if len(removed) > 0 {
+		e.o.Log.Warn().Str("event", "grant.reconcile").Str("instance", name).Strs("removed", removed).
+			Msg("removed grants with no active approval")
+	}
+	return nil
 }

@@ -10,13 +10,9 @@ import (
 	"syscall"
 )
 
-// lockFile takes an exclusive flock on path (created if missing) and
-// returns its release.
-func lockFile(path string) (func(), error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
+// lockFD takes an exclusive flock on an open file and returns its release.
+func lockFD(f *os.File) (func(), error) {
+	var err error
 	for {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
 		if err != syscall.EINTR {
@@ -24,13 +20,9 @@ func lockFile(path string) (func(), error) {
 		}
 	}
 	if err != nil {
-		_ = f.Close()
 		return nil, err
 	}
-	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
-	}, nil
+	return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }, nil
 }
 
 // chownLike gives f the owner of old, when running as root.
@@ -43,19 +35,29 @@ func chownLike(f *os.File, old fs.FileInfo) {
 	}
 }
 
+// chownFile gives a newly created file to account, when running as root.
+func chownFile(f *os.File, account string) {
+	if uid, gid, ok := accountIDs(account); ok {
+		_ = f.Chown(uid, gid)
+	}
+}
+
 // chownNew gives a newly created path to account, when running as root.
 func chownNew(path, account string) {
+	if uid, gid, ok := accountIDs(account); ok {
+		_ = os.Lchown(path, uid, gid)
+	}
+}
+
+func accountIDs(account string) (int, int, bool) {
 	if os.Geteuid() != 0 || account == "" {
-		return
+		return 0, 0, false
 	}
 	u, err := user.Lookup(account)
 	if err != nil {
-		return
+		return 0, 0, false
 	}
 	uid, err1 := strconv.Atoi(u.Uid)
 	gid, err2 := strconv.Atoi(u.Gid)
-	if err1 != nil || err2 != nil {
-		return
-	}
-	_ = os.Chown(path, uid, gid)
+	return uid, gid, err1 == nil && err2 == nil
 }

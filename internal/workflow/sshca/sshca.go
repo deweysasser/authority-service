@@ -209,6 +209,11 @@ func (c *CA) principals(t workflow.Task) ([]string, error) {
 			if !userRE.MatchString(t.Requester.Name) {
 				return nil, workflow.Permanentf("requester name %q can't be used as a principal", t.Requester.Name)
 			}
+			if c.reservedPrincipal(t.Requester.Name) {
+				// A requester named "root" (or "deploy") must not get that
+				// principal through a lower level's {user}.
+				return nil, workflow.Permanentf("requester name %q is a reserved principal", t.Requester.Name)
+			}
 			p = t.Requester.Name
 		}
 		if !slices.Contains(out, p) {
@@ -216,6 +221,21 @@ func (c *CA) principals(t workflow.Task) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// reservedPrincipal reports whether name is a principal some level grants
+// literally, or a system account.
+func (c *CA) reservedPrincipal(name string) bool {
+	switch name {
+	case "root", "admin", "administrator", "toor", "daemon", "bin", "sys", "nobody":
+		return true
+	}
+	for _, ps := range c.cfg.Principals {
+		if slices.Contains(ps, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func parsePublicKey(s string) (ssh.PublicKey, error) {

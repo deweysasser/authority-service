@@ -195,13 +195,15 @@ func TestLocalLimitsArePermanent(t *testing.T) {
 	pk, _ := userKey(t)
 	past := t0.Add(-time.Second)
 	cases := map[string]func(*workflow.Task){
-		"unknown account": func(tk *workflow.Task) { tk.Scope = vals(t, map[string]any{"account": "admin"}) },
-		"no account":      func(tk *workflow.Task) { tk.Scope = nil },
-		"no valid_until":  func(tk *workflow.Task) { tk.ValidUntil = nil },
-		"past":            func(tk *workflow.Task) { tk.ValidUntil = &past },
-		"bad user":        func(tk *workflow.Task) { tk.Requester.Name = "alice,root" },
-		"options":         func(tk *workflow.Task) { tk.PublicKey = `command="sh" ` + tk.PublicKey },
-		"two lines":       func(tk *workflow.Task) { tk.PublicKey += "\n" + tk.PublicKey },
+		"unknown account":                        func(tk *workflow.Task) { tk.Scope = vals(t, map[string]any{"account": "admin"}) },
+		"no account":                             func(tk *workflow.Task) { tk.Scope = nil },
+		"no valid_until":                         func(tk *workflow.Task) { tk.ValidUntil = nil },
+		"past":                                   func(tk *workflow.Task) { tk.ValidUntil = &past },
+		"bad user":                               func(tk *workflow.Task) { tk.Requester.Name = "alice,root" },
+		"user named root":                        func(tk *workflow.Task) { tk.Requester.Name = "root" },
+		"user named like a configured principal": func(tk *workflow.Task) { tk.Requester.Name = "deploy" },
+		"options":                                func(tk *workflow.Task) { tk.PublicKey = `command="sh" ` + tk.PublicKey },
+		"two lines":                              func(tk *workflow.Task) { tk.PublicKey += "\n" + tk.PublicKey },
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {

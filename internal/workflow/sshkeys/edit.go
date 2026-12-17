@@ -3,8 +3,11 @@ package sshkeys
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -83,11 +86,39 @@ func filter(content []byte, r editReq) (out []byte, removed []string, changed bo
 
 // localEditor edits files on this machine: flock on <file>.lock, write a
 // temp file in the same directory, fsync, atomic rename.
+//
+// The executor usually runs as root while the account owns the directory,
+// so the directory and files may be symlinks planted to redirect the edit
+// (~/.ssh -> /root/.ssh). The directory must not be a symlink, and every
+// operation goes through an os.Root opened on it, checked to be the same
+// directory that was inspected: nothing can escape it.
 type localEditor struct{}
 
+var errSymlink = errors.New("refusing to follow a symlink")
+
+func openKeyDir(dir string) (*os.Root, error) {
+	before, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if before.Mode()&fs.ModeSymlink != 0 || !before.IsDir() {
+		return nil, fmt.Errorf("%s: %w (or not a directory)", dir, errSymlink)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	after, err := root.Stat(".")
+	if err != nil || !os.SameFile(before, after) {
+		_ = root.Close()
+		return nil, fmt.Errorf("%s changed while opening it", dir)
+	}
+	return root, nil
+}
+
 func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
-	dir := filepath.Dir(r.path)
-	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+	dir, base := filepath.Dir(r.path), filepath.Base(r.path)
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
 		if len(r.add) == 0 {
 			return nil, nil
 		}
@@ -101,17 +132,47 @@ func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
 	} else if err != nil {
 		return nil, err
 	}
+	root, err := openKeyDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
 
-	unlock, err := lockFile(r.path + ".lock")
+	for _, n := range []string{base, base + ".lock"} {
+		if st, err := root.Lstat(n); err == nil && st.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s: %w", filepath.Join(dir, n), errSymlink)
+		}
+	}
+	lf, err := root.OpenFile(base+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("lock: %w", err)
+	}
+	defer func() { _ = lf.Close() }()
+	unlock, err := lockFD(lf)
 	if err != nil {
 		return nil, fmt.Errorf("lock: %w", err)
 	}
 	defer unlock()
 
-	content, err := os.ReadFile(r.path)
+	var content []byte
+	var st fs.FileInfo
+	f, err := root.Open(base)
 	exists := err == nil
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
+	}
+	if exists {
+		st, err = f.Stat()
+		if err == nil && !st.Mode().IsRegular() {
+			err = fmt.Errorf("%s is not a regular file", r.path)
+		}
+		if err == nil {
+			content, err = io.ReadAll(io.LimitReader(f, 16<<20))
+		}
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !exists && len(r.add) == 0 {
 		return nil, nil
@@ -121,29 +182,26 @@ func (localEditor) edit(_ context.Context, r editReq) ([]string, error) {
 		return removed, nil
 	}
 	mode := fs.FileMode(0o600)
-	var st fs.FileInfo
 	if exists {
-		if st, err = os.Stat(r.path); err != nil {
-			return nil, err
-		}
 		mode = st.Mode().Perm()
 	}
-	if err := writeAtomic(r.path, out, mode, st, r.owner); err != nil {
+	if err := writeAtomic(root, base, out, mode, st, r.owner); err != nil {
 		return nil, err
 	}
 	return removed, nil
 }
 
-func writeAtomic(path string, data []byte, mode fs.FileMode, old fs.FileInfo, owner string) (err error) {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+func writeAtomic(root *os.Root, base string, data []byte, mode fs.FileMode, old fs.FileInfo, owner string) (err error) {
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmp := "." + base + ".tmp-" + hex.EncodeToString(rnd[:])
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
 	defer func() {
 		if err != nil {
-			_ = os.Remove(tmp)
+			_ = root.Remove(tmp)
 		}
 	}()
 	if _, err = f.Write(data); err != nil {
@@ -157,7 +215,7 @@ func writeAtomic(path string, data []byte, mode fs.FileMode, old fs.FileInfo, ow
 	if old != nil {
 		chownLike(f, old)
 	} else {
-		chownNew(tmp, owner)
+		chownFile(f, owner)
 	}
 	if err = f.Sync(); err != nil {
 		_ = f.Close()
@@ -166,18 +224,12 @@ func writeAtomic(path string, data []byte, mode fs.FileMode, old fs.FileInfo, ow
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	if err = root.Rename(tmp, base); err != nil {
 		return err
 	}
-	syncDir(dir)
-	return nil
-}
-
-func syncDir(dir string) {
-	d, err := os.Open(dir)
-	if err != nil {
-		return
+	if d, err := root.Open("."); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
-	_ = d.Sync()
-	_ = d.Close()
+	return nil
 }

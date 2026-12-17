@@ -52,6 +52,9 @@ if [ ! -d "$dir" ]; then
   chmod 700 -- "$dir"
   if [ "$(id -u)" = 0 ]; then chown -- "$owner" "$dir" 2>/dev/null || true; fi
 fi
+for f in "$dir" "$path" "$path.lock"; do
+  if [ -L "$f" ]; then echo "refusing to follow a symlink: $f" >&2; exit 4; fi
+done
 if command -v flock >/dev/null 2>&1; then
   exec 9>>"$path.lock"
   flock -w 60 9

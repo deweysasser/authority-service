@@ -386,3 +386,47 @@ func TestRemoteCommandIsConstant(t *testing.T) {
 	assert.NotContains(t, remoteCommand, "approval:g")
 	assert.True(t, strings.HasPrefix(remoteCommand, "sh -c '"))
 }
+
+// An account owner can't redirect the edit with symlinks: a ~/.ssh that
+// points at another account's directory, an authorized_keys or lock file
+// that points elsewhere.
+func TestRefusesSymlinks(t *testing.T) {
+	modes(t, func(t *testing.T, remote bool) {
+		ctx := context.Background()
+		key := pubKey(t)
+		grant := func(f *fixture) error {
+			_, err := f.k.Grant(ctx, task(t, "g1", key, map[string]any{"hosts": []string{"db-1"}, "account": "app"}))
+			return err
+		}
+		victim := func(f *fixture) string {
+			f.write(t, "db-1", "root", "ssh-ed25519 AAAAroot admin@laptop\n")
+			return filepath.Dir(f.file("db-1", "root"))
+		}
+
+		// ~app/.ssh -> ~root/.ssh
+		f := newFixture(t, remote, "")
+		target := victim(f)
+		appDir := filepath.Dir(f.file("db-1", "app"))
+		require.NoError(t, os.MkdirAll(filepath.Dir(appDir), 0o700))
+		require.NoError(t, os.Symlink(target, appDir))
+		assert.ErrorContains(t, grant(f), "symlink")
+		assert.Equal(t, "ssh-ed25519 AAAAroot admin@laptop\n", f.read(t, "db-1", "root"), "root's keys untouched")
+
+		// ~app/.ssh/authorized_keys -> ~root/.ssh/authorized_keys
+		f = newFixture(t, remote, "")
+		target = victim(f)
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-1", "app")), 0o700))
+		require.NoError(t, os.Symlink(filepath.Join(target, "authorized_keys"), f.file("db-1", "app")))
+		assert.ErrorContains(t, grant(f), "symlink")
+		assert.Equal(t, "ssh-ed25519 AAAAroot admin@laptop\n", f.read(t, "db-1", "root"))
+
+		// the lock file -> somewhere else
+		f = newFixture(t, remote, "")
+		target = victim(f)
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-1", "app")), 0o700))
+		require.NoError(t, os.Symlink(filepath.Join(target, "planted"), f.file("db-1", "app")+".lock"))
+		assert.ErrorContains(t, grant(f), "symlink")
+		_, err := os.Lstat(filepath.Join(target, "planted"))
+		assert.True(t, os.IsNotExist(err), "nothing created through the lock symlink")
+	})
+}

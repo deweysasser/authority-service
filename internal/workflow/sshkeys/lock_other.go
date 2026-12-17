@@ -7,8 +7,10 @@ import (
 	"os"
 )
 
-// lockFile is a no-op where flock is unavailable.
-func lockFile(string) (func(), error) { return func() {}, nil }
+// lockFD is a no-op where flock is unavailable.
+func lockFD(*os.File) (func(), error) { return func() {}, nil }
+
+func chownFile(*os.File, string) {}
 
 func chownLike(*os.File, fs.FileInfo) {}
 
