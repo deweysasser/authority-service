@@ -116,8 +116,10 @@ func (o *OIDC) Verify(ctx context.Context, raw, nonce string) (Identity, error) 
 	if err := idt.Claims(&all); err != nil {
 		return Identity{}, err
 	}
+	// Without auth_time the sign-in time is unknown (not iat: a token can
+	// be minted from an old IdP session), so step-up checks fail closed.
 	id := Identity{Issuer: idt.Issuer, Subject: idt.Subject, Email: c.Email, Name: c.Name,
-		PreferredUsername: c.PreferredUsername, ACR: c.ACR, Claims: all, RawIDToken: raw, AuthTime: idt.IssuedAt}
+		PreferredUsername: c.PreferredUsername, ACR: c.ACR, Claims: all, RawIDToken: raw}
 	switch v := c.EmailVerified.(type) {
 	case bool:
 		id.EmailVerified = v
@@ -134,5 +136,8 @@ func (o *OIDC) Verify(ctx context.Context, raw, nonce string) (Identity, error) 
 // (allowing clock skew): the check after a step-up round trip, since an
 // IdP may ignore max_age.
 func (id Identity) FreshEnough(now time.Time, maxAge time.Duration) bool {
+	if id.AuthTime.IsZero() {
+		return false
+	}
 	return now.Sub(id.AuthTime) <= maxAge+clockSkew
 }

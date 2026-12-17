@@ -49,6 +49,13 @@ func TestVerify(t *testing.T) {
 	_, err = o.Verify(ctx, idp.Sign(c), "n1")
 	assert.Error(t, err, "expired")
 
+	c = claims()
+	delete(c, "auth_time")
+	id, err = o.Verify(ctx, idp.Sign(c), "n1")
+	require.NoError(t, err)
+	assert.True(t, id.AuthTime.IsZero(), "no auth_time: unknown, not iat")
+	assert.False(t, id.FreshEnough(now, 24*time.Hour), "unknown sign-in time fails step-up")
+
 	u := o.AuthURL("st", "n", "v", 10*time.Minute, false)
 	assert.Contains(t, u, "max_age=600")
 	assert.Contains(t, u, "code_challenge_method=S256")

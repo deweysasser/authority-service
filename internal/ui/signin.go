@@ -18,18 +18,45 @@ import (
 type flowPayload struct {
 	// MaxAge is the step-up requirement the sign-in must meet (0: none).
 	MaxAge time.Duration `json:"max_age,omitempty"`
+	// Binding is the hash of the browser-binding cookie's value.
+	Binding string `json:"binding"`
 	// Restore is a vote form to put back after a step-up, for HumanID only.
 	Restore *voteForm `json:"restore,omitempty"`
 	HumanID string    `json:"human_id,omitempty"`
 }
 
-// safeReturn keeps post-login redirects on this site: a path, never a
-// scheme-relative or backslash URL.
+// safeReturn keeps post-login redirects on this site: it rebuilds a
+// path-and-query from the parsed value and refuses anything with a scheme,
+// host, user info, control characters or backslashes.
 func safeReturn(s string) string {
-	if s == "" || s[0] != '/' || strings.HasPrefix(s, "//") || strings.ContainsAny(s, "\\\r\n") {
-		return "/inbox"
+	const home = "/inbox"
+	for _, c := range s {
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return home
+		}
 	}
-	return s
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" {
+		return home
+	}
+	p := u.EscapedPath()
+	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return home
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	return p
+}
+
+// flowCookie names the cookie that binds a sign-in to the browser that
+// started it (login CSRF): the callback must present it.
+func (u *UI) flowCookie(state string) string {
+	name := "approval_flow_" + auth.S256(state)[:12]
+	if u.secure {
+		name = "__Host-" + name
+	}
+	return name
 }
 
 // startSignIn sends the browser to the IdP. maxAge > 0 is a step-up.
@@ -44,12 +71,16 @@ func (u *UI) startSignIn(w http.ResponseWriter, r *http.Request, returnTo string
 		return
 	}
 	state, nonce, verifier := auth.RandomString(24), auth.RandomString(24), auth.RandomString(48)
+	binding := auth.RandomString(24)
+	p.Binding = auth.HashToken(binding)
 	payload, _ := json.Marshal(p)
 	if err := u.st.SaveFlow(r.Context(), state, store.Flow{Nonce: nonce, Verifier: verifier,
 		ReturnTo: safeReturn(returnTo), Payload: payload}); err != nil {
 		u.fail(w, r, nil, err)
 		return
 	}
+	http.SetCookie(w, &http.Cookie{Name: u.flowCookie(state), Value: binding, Path: "/", HttpOnly: true,
+		Secure: u.secure, SameSite: http.SameSiteLaxMode, MaxAge: int(store.FlowTTL.Seconds())})
 	http.Redirect(w, r, u.cfg.OIDC.AuthURL(state, nonce, verifier, p.MaxAge, false), http.StatusSeeOther)
 }
 
@@ -63,7 +94,8 @@ func (u *UI) handleCallback(w http.ResponseWriter, r *http.Request) {
 		u.fail(w, r, nil, errForbidden("The identity provider refused sign-in: "+e))
 		return
 	}
-	flow, err := u.st.TakeFlow(r.Context(), q.Get("state"))
+	state := q.Get("state")
+	flow, err := u.st.TakeFlow(r.Context(), state)
 	if err != nil {
 		u.fail(w, r, nil, errBadRequest("This sign-in link has expired or was already used. Start again."))
 		return
@@ -72,6 +104,13 @@ func (u *UI) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if len(flow.Payload) > 0 {
 		_ = json.Unmarshal(flow.Payload, &p)
 	}
+	bc, err := r.Cookie(u.flowCookie(state))
+	if err != nil || p.Binding == "" || !auth.Equal(auth.HashToken(bc.Value), p.Binding) {
+		u.fail(w, r, nil, errForbidden("This sign-in was started in another browser. Start again here."))
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: u.flowCookie(state), Value: "", Path: "/", HttpOnly: true,
+		Secure: u.secure, SameSite: http.SameSiteLaxMode, MaxAge: -1})
 	id, err := u.cfg.OIDC.Exchange(r.Context(), q.Get("code"), flow.Verifier, flow.Nonce)
 	if err != nil {
 		u.log.Warn().Err(err).Msg("oidc callback")
@@ -81,9 +120,12 @@ func (u *UI) handleCallback(w http.ResponseWriter, r *http.Request) {
 	now := u.st.Now()
 	if p.MaxAge > 0 && !id.FreshEnough(now, p.MaxAge) {
 		u.srv.Metrics().Inc("approval_step_up_total", "result", "stale")
-		u.fail(w, r, nil, errForbidden(fmt.Sprintf(
-			"The identity provider did not ask you to sign in again (last sign-in %s ago; this needs %s). Sign out of the identity provider and retry.",
-			formatDuration(now.Sub(id.AuthTime)), formatDuration(p.MaxAge))))
+		msg := fmt.Sprintf("The identity provider did not ask you to sign in again (last sign-in %s ago; this needs %s). Sign out of the identity provider and retry.",
+			formatDuration(now.Sub(id.AuthTime)), formatDuration(p.MaxAge))
+		if id.AuthTime.IsZero() {
+			msg = "The identity provider did not say when you signed in (no auth_time), so a recent sign-in can't be confirmed. An administrator can turn this check off with --vote-max-auth-age 0."
+		}
+		u.fail(w, r, nil, errForbidden(msg))
 		return
 	}
 	actor, err := u.st.SignInHuman(r.Context(), store.SignIn{

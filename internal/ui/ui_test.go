@@ -308,3 +308,51 @@ func TestSignOut(t *testing.T) {
 	assert.Equal(t, http.StatusSeeOther, resp.StatusCode)
 	assert.True(t, strings.HasPrefix(resp.Header.Get("Location"), "/auth/login"))
 }
+
+func TestSafeReturn(t *testing.T) {
+	for in, want := range map[string]string{
+		"/r/abc?restore=x":       "/r/abc?restore=x",
+		"/inbox":                 "/inbox",
+		"":                       "/inbox",
+		"//evil.example":         "/inbox",
+		"/\\evil.example":        "/inbox",
+		"https://evil.example/":  "/inbox",
+		"javascript:alert(1)":    "/inbox",
+		"/x\r\nSet-Cookie: a=b":  "/inbox",
+		"/x\tfoo":                "/inbox",
+		"r/relative":             "/inbox",
+		"/%2F/evil.example":      "/%2F/evil.example",
+		"//user@evil.example/":   "/inbox",
+		"/ok\x7f":                "/inbox",
+		"/caf\u00e9?q=1#frag":    "/caf%C3%A9?q=1",
+		"http:/evil.example":     "/inbox",
+		"/./..//evil.example":    "/./..//evil.example",
+		"/\u2028evil":            "/%E2%80%A8evil",
+		"%2F%2Fevil.example/x":   "/inbox",
+		"/a b":                   "/a%20b",
+		"/a?next=//evil.example": "/a?next=//evil.example",
+	} {
+		assert.Equal(t, want, safeReturn(in), "%q", in)
+	}
+}
+
+func TestLoginCSRFRefused(t *testing.T) {
+	e := newEnv(t, 0)
+	// The attacker starts a sign-in and stops before the callback…
+	attacker := e.browser()
+	attacker.CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		if req.URL.Path == "/auth/callback" {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	resp, err := attacker.Get(e.base + "/auth/login")
+	require.NoError(t, err)
+	resp.Body.Close()
+	cb := resp.Header.Get("Location")
+	require.Contains(t, cb, "/auth/callback?")
+	// …and lures the victim to the callback URL.
+	code, body, _ := e.get(e.browser(), strings.TrimPrefix(cb, e.base))
+	assert.Equal(t, http.StatusForbidden, code)
+	assert.Contains(t, body, "started in another browser")
+}
