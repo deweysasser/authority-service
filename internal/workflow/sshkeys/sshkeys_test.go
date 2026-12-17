@@ -432,54 +432,122 @@ func TestRefusesSymlinks(t *testing.T) {
 	})
 }
 
-// TestRemoteAsRootDropsToAccount: as root, a key file in a directory the
-// account controls is edited as the account (runuser), so a symlink it
-// plants can't make root read or write elsewhere. Fake id and runuser
-// stand in for root.
-func TestRemoteAsRootDropsToAccount(t *testing.T) {
-	bin := t.TempDir()
-	logf := filepath.Join(bin, "runuser.log")
-	fake := map[string]string{
-		// root until runuser has dropped privileges
-		"id": "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ] && [ -z \"${AP_ASUSER:-}\" ]; then echo 0; else echo " +
-			strconv.Itoa(os.Getuid()) + "; fi\n",
-		"runuser": "#!/bin/sh\necho \"$2\" >> " + logf + "\nshift 3\nexec \"$@\"\n",
-	}
-	for name, script := range fake {
-		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f := newFixture(t, true, "")
-	tk := task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"db-2"}, "account": "deploy"})
-	_, err := f.k.Grant(context.Background(), tk)
-	require.NoError(t, err)
-	assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
-	b, err := os.ReadFile(logf)
-	require.NoError(t, err, "the edit ran through runuser")
-	assert.Equal(t, "deploy\n", string(b))
+// rootSim makes the remote script believe it runs as root: a fake id
+// (uid 0 until runuser has dropped privileges), a stat reporting root as
+// owner except for paths ending with a marker, a find that reports
+// paths containing a writable marker as group/world-writable, and a
+// runuser that logs the account and runs the command.
+type rootSim struct {
+	bin, log string
 }
 
-// TestRemoteAsRootRechecksPinnedDir: when root stays root because the key
-// directory looked root's alone, the directory it actually entered is
-// checked again; one swapped in between is refused. A fake stat reports
-// the path (and every directory above it) as root's and the entered
-// directory (".") as the account's.
-func TestRemoteAsRootRechecksPinnedDir(t *testing.T) {
+func newRootSim(t *testing.T, notRoot, writable string) *rootSim {
+	t.Helper()
 	bin := t.TempDir()
+	r := &rootSim{bin: bin, log: filepath.Join(bin, "runuser.log")}
+	me := strconv.Itoa(os.Getuid())
 	fake := map[string]string{
-		"id":      "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ]; then echo 0; else echo 4242; fi\n",
-		"stat":    "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = . ]; then echo 4242; else echo 0; fi\n",
-		"runuser": "#!/bin/sh\necho \"runuser must not run\" >&2\nexit 9\n",
-		"find":    "#!/bin/sh\nexit 0\n", // nothing group- or world-writable
+		"id": "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ] && [ -z \"${AP_ASUSER:-}\" ]; then echo 0; else echo " +
+			me + "; fi\n",
+		// stat [-c|-f] FMT -- PATH: root unless PATH ends with notRoot. With
+		// notRoot "." only the literal cwd is the account's (a directory
+		// swapped between the path check and the cd).
+		"stat": "#!/bin/sh\nfor last; do :; done\nm=" + shellQuote(notRoot) + "\n" +
+			"if [ \"$m\" = . ]; then if [ \"$last\" = . ]; then echo " + me + "; else echo 0; fi; exit 0; fi\n" +
+			"if [ \"$last\" = . ]; then last=$(pwd -P); fi\n" +
+			"case \"$last\" in *\"$m\") [ -n \"$m\" ] && { echo " + me + "; exit 0; } ;; esac\necho 0\n",
+		// find D -maxdepth 0 ( -perm ... ) -print: writable if D contains the marker.
+		"find":    "#!/bin/sh\nm=" + shellQuote(writable) + "\ncase \"$1\" in *\"$m\"*) [ -n \"$m\" ] && echo \"$1\" ;; esac\nexit 0\n",
+		"runuser": "#!/bin/sh\necho \"$2\" >> " + shellQuote(r.log) + "\nshift 3\nexec \"$@\"\n",
 	}
 	for name, script := range fake {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	f := newFixture(t, true, "")
-	require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+	return r
+}
+
+// dropped reports which accounts runuser was asked to become.
+func (r *rootSim) dropped(t *testing.T) string {
+	b, err := os.ReadFile(r.log)
+	if os.IsNotExist(err) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(b)
+}
+
+func grantDeploy(t *testing.T, f *fixture) error {
 	tk := task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"db-2"}, "account": "deploy"})
 	_, err := f.k.Grant(context.Background(), tk)
-	require.ErrorContains(t, err, "changed underfoot")
-	assert.Empty(t, f.read(t, "db-2", "deploy"))
+	return err
+}
+
+// TestRemoteAsRoot: as root for another account, the script edits in
+// place only where the key directory and everything above it (logical and
+// physical path) is root's and writable by no one else; anywhere else it
+// re-runs as the account; and it re-checks the directory it entered.
+func TestRemoteAsRoot(t *testing.T) {
+	t.Run("root's alone: edits in place", func(t *testing.T) {
+		r := newRootSim(t, "", "")
+		f := newFixture(t, true, "")
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+		require.NoError(t, grantDeploy(t, f))
+		assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
+		assert.Empty(t, r.dropped(t), "no privilege drop needed")
+	})
+	t.Run("account's directory: runs as the account", func(t *testing.T) {
+		r := newRootSim(t, ".ssh", "")
+		f := newFixture(t, true, "")
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+		require.NoError(t, grantDeploy(t, f))
+		assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
+		assert.Equal(t, "deploy\n", r.dropped(t))
+	})
+	t.Run("writable ancestor: runs as the account", func(t *testing.T) {
+		r := newRootSim(t, "", "db-2")
+		f := newFixture(t, true, "")
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+		require.NoError(t, grantDeploy(t, f))
+		assert.Equal(t, "deploy\n", r.dropped(t))
+	})
+	t.Run("account's symlink on the path: runs as the account", func(t *testing.T) {
+		// db-2/deploy is a symlink (to db-2/tgt) the account owns; every
+		// real directory is root's.
+		r := newRootSim(t, "/db-2/deploy", "")
+		f := newFixture(t, true, "")
+		tgt := filepath.Join(f.root, "db-2", "tgt")
+		require.NoError(t, os.MkdirAll(filepath.Join(tgt, ".ssh"), 0o700))
+		require.NoError(t, os.Symlink(tgt, filepath.Join(f.root, "db-2", "deploy")))
+		require.NoError(t, grantDeploy(t, f))
+		assert.Equal(t, "deploy\n", r.dropped(t), "a symlink the account owns is never trusted as root")
+	})
+	t.Run("root's symlink on the path: edits in place", func(t *testing.T) {
+		r := newRootSim(t, "", "")
+		f := newFixture(t, true, "")
+		tgt := filepath.Join(f.root, "db-2", "tgt")
+		require.NoError(t, os.MkdirAll(filepath.Join(tgt, ".ssh"), 0o700))
+		require.NoError(t, os.Symlink(tgt, filepath.Join(f.root, "db-2", "deploy")))
+		require.NoError(t, grantDeploy(t, f))
+		assert.Empty(t, r.dropped(t))
+		assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
+	})
+	t.Run("directory swapped after the check: refused", func(t *testing.T) {
+		r := newRootSim(t, ".", "")
+		f := newFixture(t, true, "")
+		require.NoError(t, os.MkdirAll(filepath.Dir(f.file("db-2", "deploy")), 0o700))
+		require.ErrorContains(t, grantDeploy(t, f), "changed underfoot")
+		assert.Empty(t, f.read(t, "db-2", "deploy"))
+		assert.Empty(t, r.dropped(t))
+	})
+	t.Run("missing directory under a root parent: created root's, 0755", func(t *testing.T) {
+		r := newRootSim(t, "", "")
+		f := newFixture(t, true, "")
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Dir(f.file("db-2", "deploy"))), 0o700))
+		require.NoError(t, grantDeploy(t, f))
+		st, err := os.Stat(filepath.Dir(f.file("db-2", "deploy")))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), st.Mode().Perm())
+		assert.Empty(t, r.dropped(t))
+	})
 }
