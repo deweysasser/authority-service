@@ -9,9 +9,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // Executor limits.

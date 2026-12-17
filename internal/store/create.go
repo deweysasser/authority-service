@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 // ErrNotEnoughApprovers means excluding the requester left fewer seats than

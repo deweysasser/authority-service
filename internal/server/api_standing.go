@@ -3,7 +3,7 @@ package server
 import (
 	"net/http"
 
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 func (s *Server) listStanding(w http.ResponseWriter, r *http.Request) {

@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // addHuman creates an active human who accepts the broker client, and

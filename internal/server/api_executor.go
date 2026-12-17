@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/store"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // MaxGrantPage bounds one page of GET /executor/{id}/grants.

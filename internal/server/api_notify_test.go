@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/deweysasser/approval-service/internal/seal"
+	"github.com/deweysasser/authority-service/internal/seal"
 )
 
 func TestChannelsAPI(t *testing.T) {

@@ -12,8 +12,8 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/deweysasser/approval-service/internal/client"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/client"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // Clock skew tolerated on a task's validity against the local limit.

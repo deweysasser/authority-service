@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/auth"
 )
 
 // Actor states.

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 type registerBody struct {

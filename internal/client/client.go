@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/server"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/server"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // Error is an API problem response.

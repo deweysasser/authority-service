@@ -31,7 +31,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 const vaultToken = "hvs.s3cr3t-vault-token"

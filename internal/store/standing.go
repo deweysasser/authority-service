@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 // Requesters lists who may file cases of a standing request for themselves

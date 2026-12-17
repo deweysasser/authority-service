@@ -15,8 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 var t0 = time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)

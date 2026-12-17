@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Module `github.com/deweysasser/approval-service`; binary name `approval-service` (the template derives it from the module; spec examples say `approval`).
+- Module `github.com/deweysasser/authority-service`; binary name `approval-service` (the template derives it from the module; spec examples say `approval`).
 - Tokens: 256-bit random, base62, prefixes `apc_` (client), `aph_` (human), `apa_` (agent), `apx_` (executor); stored as sha256 hex only.
 - IDs are UUIDv7. Requests the caller can't see return 404.
 - Errors are RFC 9457 `application/problem+json` with `type` slugs from spec §6.

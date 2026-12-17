@@ -17,9 +17,9 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"github.com/deweysasser/approval-service/internal/netguard"
-	"github.com/deweysasser/approval-service/internal/obs"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/netguard"
+	"github.com/deweysasser/authority-service/internal/obs"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // Config configures the dispatcher.

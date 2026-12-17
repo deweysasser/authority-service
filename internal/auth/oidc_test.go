@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/auth/oidctest"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/auth/oidctest"
 )
 
 func TestVerify(t *testing.T) {

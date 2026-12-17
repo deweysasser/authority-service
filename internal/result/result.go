@@ -6,7 +6,7 @@ package result
 import (
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 // Status is a request's result status.

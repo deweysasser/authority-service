@@ -15,8 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/seal"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/seal"
 )
 
 // Seal purposes.

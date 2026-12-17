@@ -21,11 +21,11 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/deweysasser/approval-service/internal/client"
-	"github.com/deweysasser/approval-service/internal/executor"
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/store"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/client"
+	"github.com/deweysasser/authority-service/internal/executor"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // ---- approval request / done ----

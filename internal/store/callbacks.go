@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/auth"
 )
 
 // MaxCallbackPrefixes bounds a client's callback allowlist.

@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/auth"
 )
 
 // Roles (spec §5.3).

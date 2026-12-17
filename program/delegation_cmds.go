@@ -8,8 +8,8 @@ import (
 	"net/url"
 	"os"
 
-	"github.com/deweysasser/approval-service/internal/client"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/client"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // DelegateCmd delegates a seat on one request (by id) or on a standing

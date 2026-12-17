@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // RequestDoc is the API form of a request: the store document plus its URL,

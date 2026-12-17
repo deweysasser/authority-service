@@ -17,13 +17,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/client"
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/seal"
-	"github.com/deweysasser/approval-service/internal/server"
-	"github.com/deweysasser/approval-service/internal/store"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/client"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/seal"
+	"github.com/deweysasser/authority-service/internal/server"
+	"github.com/deweysasser/authority-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 const pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"

@@ -18,14 +18,14 @@ import (
 
 	"github.com/rs/zerolog/log"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/netguard"
-	"github.com/deweysasser/approval-service/internal/notify"
-	"github.com/deweysasser/approval-service/internal/obs"
-	"github.com/deweysasser/approval-service/internal/seal"
-	"github.com/deweysasser/approval-service/internal/server"
-	"github.com/deweysasser/approval-service/internal/store"
-	"github.com/deweysasser/approval-service/internal/ui"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/netguard"
+	"github.com/deweysasser/authority-service/internal/notify"
+	"github.com/deweysasser/authority-service/internal/obs"
+	"github.com/deweysasser/authority-service/internal/seal"
+	"github.com/deweysasser/authority-service/internal/server"
+	"github.com/deweysasser/authority-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/ui"
 )
 
 // readSecret reads a secret file, trimming the trailing newline.

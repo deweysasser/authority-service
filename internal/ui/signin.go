@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/server"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/server"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // flowPayload rides along an OIDC round trip.

@@ -37,7 +37,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // TypeName is the registered workflow type.

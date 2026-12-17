@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/result"
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/result"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // Grant execution defaults (spec §9.2).

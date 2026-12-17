@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/authority-service/internal/auth"
 )
 
 // Limits for authentication state.

@@ -1,4 +1,4 @@
-module github.com/deweysasser/approval-service
+module github.com/deweysasser/authority-service
 
 go 1.26.0
 

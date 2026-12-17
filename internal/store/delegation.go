@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/route"
+	"github.com/deweysasser/authority-service/internal/route"
 )
 
 // Delegation errors (spec §4.3).

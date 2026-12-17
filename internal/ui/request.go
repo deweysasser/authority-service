@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 // voteForm is the approval page's form as submitted, kept so a step-up

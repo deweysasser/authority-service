@@ -12,7 +12,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 // Task kinds.

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
-	"github.com/deweysasser/approval-service/internal/store"
+	"github.com/deweysasser/authority-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/store"
 )
 
 func (u *UI) mountPages(mux *http.ServeMux, page func(handler) http.Handler) {

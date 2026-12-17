@@ -5,7 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 // EvidenceOIDC is the instance policy for verified approvals (spec §9.6).

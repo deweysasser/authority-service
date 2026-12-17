@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/authority-service/internal/scope"
 )
 
 //go:embed templates

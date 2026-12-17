@@ -34,7 +34,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/deweysasser/approval-service/internal/workflow"
+	"github.com/deweysasser/authority-service/internal/workflow"
 )
 
 // TypeName is the registered workflow type.

@@ -10,7 +10,7 @@
 package store
 
 import (
-	"github.com/deweysasser/approval-service/internal/seal"
+	"github.com/deweysasser/authority-service/internal/seal"
 
 	"context"
 	"database/sql"

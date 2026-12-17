@@ -19,8 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
-	"github.com/deweysasser/approval-service/internal/client"
-	"github.com/deweysasser/approval-service/internal/executor"
+	"github.com/deweysasser/authority-service/internal/client"
+	"github.com/deweysasser/authority-service/internal/executor"
 )
 
 func startServer(t *testing.T, data string) string {

@@ -3,7 +3,7 @@ package ui
 import (
 	"net/http"
 
-	"github.com/deweysasser/approval-service/internal/server"
+	"github.com/deweysasser/authority-service/internal/server"
 )
 
 // handleVerifyLink confirms an email channel from the link in its
