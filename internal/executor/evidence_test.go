@@ -33,13 +33,14 @@ func TestVerifyEvidence(t *testing.T) {
 	granted := scope.Values{"account": json.RawMessage(`"root"`), "public_key": json.RawMessage(`"ssh-ed25519 AAAA"`)}
 	now := time.Now().Truncate(time.Second)
 	until := now.Add(time.Hour)
-	task := workflow.Task{RequestID: "r1", Requester: workflow.Requester{Name: "erin", Subject: "erin-sub", Issuer: idp.URL},
-		Schema: &schema, Scope: granted, ValidUntil: &until, Kind: workflow.KindGrant}
+	task := workflow.Task{Instance: "root-ssh", RequestID: "r1", Kind: workflow.KindGrant, PublicKey: "ssh-ed25519 AAAA",
+		Requester: workflow.Requester{Name: "erin", Subject: "erin-sub", Issuer: idp.URL},
+		Schema:    &schema, Scope: granted, ValidUntil: &until}
 
 	vote := func(signer *oidctest.IdP, sub string, seat int, sc scope.Values, mut func(map[string]any)) workflow.Evidence {
 		e := workflow.Evidence{Seat: seat, VoteRev: 1, Scope: sc, DurationMS: time.Hour.Milliseconds()}
-		b := workflow.Binding{RequestID: "r1", Requester: "erin", Schema: schema, Seat: seat, VoteRev: 1, Scope: sc,
-			DurationMS: e.DurationMS}
+		b := workflow.Binding{Instance: "root-ssh", RequestID: "r1", Requester: "erin", ReqIssuer: idp.URL,
+			ReqSubject: "erin-sub", Schema: schema, Seat: seat, VoteRev: 1, Scope: sc, DurationMS: e.DurationMS}
 		c := map[string]any{"iss": idp.URL, "aud": idp.ClientID, "sub": sub, "iat": now.Unix(),
 			"exp":       now.Add(-time.Minute).Unix(), // expired: the executor checks iat + duration instead
 			"auth_time": now.Add(-time.Minute).Unix(), "nonce": b.Nonce(), "groups": []string{"sre"}}
@@ -62,6 +63,7 @@ func TestVerifyEvidence(t *testing.T) {
 	for name, ev := range map[string]workflow.Evidence{
 		"forged by another IdP": vote(other, "fay", 2, granted, nil),
 		"same human twice":      vote(idp, "dana", 2, granted, nil),
+		"same seat twice":       vote(idp, "fay", 1, granted, nil),
 		"requester approving":   vote(idp, "erin-sub", 2, granted, nil),
 		"narrower vote":         vote(idp, "fay", 2, narrower, nil),
 		"stale sign-in":         vote(idp, "fay", 2, granted, func(c map[string]any) { c["auth_time"] = now.Add(-time.Hour).Unix() }),
@@ -93,6 +95,20 @@ func TestVerifyEvidence(t *testing.T) {
 	tt = task
 	tt.Evidence = nil
 	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "no evidence")
+	tt = task
+	tt.Evidence = two
+	tt.PublicKey = "ssh-ed25519 BBBB"
+	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "the installed key is the approved one")
+	tt = task
+	tt.Evidence = two
+	tt.Instance = "other-instance"
+	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "instance is bound")
+	tt = task
+	tt.Evidence = two
+	tt.Requester.Subject = "someone-else"
+	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "requester identity is bound")
+	tt.Requester.Subject = ""
+	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "no requester identity")
 
 	// The task may be narrower than the votes.
 	tt = task

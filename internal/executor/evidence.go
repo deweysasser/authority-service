@@ -83,11 +83,37 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	if maxAge <= 0 {
 		maxAge = 10 * time.Minute
 	}
+	if t.Requester.Name == "" || t.Requester.Subject == "" {
+		return workflow.Permanentf("evidence: the requester has no IdP identity to check approvers against")
+	}
+	// The key the type installs must be the one the approvers saw.
+	want := workflow.String(t.Scope, "public_key")
+	if want == "" {
+		for _, f := range t.Schema.Fields {
+			if f.Name == "public_key" {
+				_ = json.Unmarshal(f.Requested, &want)
+			}
+		}
+	}
+	if t.PublicKey != want {
+		return workflow.Permanentf("evidence: the task's public key is not the approved one")
+	}
 	subs := map[string]bool{}
+	seats := map[int]bool{}
 	var reasons []string
 	for _, e := range t.Evidence {
-		if err := checkOne(ctx, v, c, t, e, maxAge, subs); err != nil {
+		if seats[e.Seat] {
+			reasons = append(reasons, fmt.Sprintf("seat %d: counted already", e.Seat))
+			continue
+		}
+		sub, err := checkOne(ctx, v, c, t, e, maxAge)
+		switch {
+		case err != nil:
 			reasons = append(reasons, fmt.Sprintf("seat %d: %v", e.Seat, err))
+		case subs[sub]:
+			reasons = append(reasons, fmt.Sprintf("seat %d: the same approver as another seat", e.Seat))
+		default:
+			subs[sub], seats[e.Seat] = true, true
 		}
 	}
 	if len(subs) < need {
@@ -97,50 +123,51 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	return nil
 }
 
+// checkOne verifies one approval and returns the approver's subject.
 func checkOne(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t workflow.Task, e workflow.Evidence,
-	maxAge time.Duration, subs map[string]bool) error {
+	maxAge time.Duration) (string, error) {
 	idt, err := v.Verify(ctx, e.Token)
 	if err != nil {
-		return err
+		return "", err
 	}
-	b := workflow.Binding{RequestID: t.RequestID, Requester: t.Requester.Name, Schema: *t.Schema, Seat: e.Seat,
+	b := workflow.Binding{Instance: t.Instance, RequestID: t.RequestID, Requester: t.Requester.Name,
+		ReqIssuer: t.Requester.Issuer, ReqSubject: t.Requester.Subject, Schema: *t.Schema, Seat: e.Seat,
 		VoteRev: e.VoteRev, Scope: e.Scope, DurationMS: e.DurationMS}
 	if idt.Nonce != b.Nonce() {
-		return fmt.Errorf("nonce doesn't match the vote")
+		return "", fmt.Errorf("nonce doesn't match the vote")
 	}
 	var cl struct {
 		AuthTime int64 `json:"auth_time"`
 	}
 	var all map[string]any
 	if err := idt.Claims(&cl); err != nil {
-		return err
+		return "", err
 	}
 	_ = idt.Claims(&all)
 	if cl.AuthTime == 0 {
-		return fmt.Errorf("no auth_time")
+		return "", fmt.Errorf("no auth_time")
 	}
 	if idt.IssuedAt.Sub(time.Unix(cl.AuthTime, 0)) > maxAge+skew {
-		return fmt.Errorf("sign-in was not fresh")
+		return "", fmt.Errorf("sign-in was not fresh")
 	}
 	if e.DurationMS <= 0 {
-		return fmt.Errorf("the vote has no duration")
+		return "", fmt.Errorf("the vote has no duration")
 	}
 	if t.ValidUntil == nil || idt.IssuedAt.Add(time.Duration(e.DurationMS)*time.Millisecond+evidenceSlack).Before(*t.ValidUntil) {
-		return fmt.Errorf("the vote doesn't last until valid_until")
+		return "", fmt.Errorf("the vote doesn't last until valid_until")
 	}
 	if !t.Schema.Covers(e.Scope, t.Scope) {
-		return fmt.Errorf("the vote doesn't cover the scope")
+		return "", fmt.Errorf("the vote doesn't cover the scope")
 	}
-	if t.Requester.Subject != "" && idt.Subject == t.Requester.Subject && idt.Issuer == t.Requester.Issuer {
-		return fmt.Errorf("the requester can't approve their own request")
+	if idt.Subject == t.Requester.Subject && idt.Issuer == t.Requester.Issuer {
+		return "", fmt.Errorf("the requester can't approve their own request")
 	}
 	for _, rule := range c.RequireClaims {
 		if !claimHolds(all, rule) {
-			return fmt.Errorf("claim %s doesn't hold", rule)
+			return "", fmt.Errorf("claim %s doesn't hold", rule)
 		}
 	}
-	subs[idt.Subject] = true
-	return nil
+	return idt.Subject, nil
 }
 
 func claimHolds(m map[string]any, rule string) bool {

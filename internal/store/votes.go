@@ -444,8 +444,9 @@ func (s *Store) checkEvidence(ctx context.Context, tx *sql.Tx, req *Request, sea
 	if err != nil || !ok {
 		return err
 	}
-	var limitsJSON string
-	if err := tx.QueryRowContext(ctx, `SELECT limits FROM workflow_instances WHERE id = ?`, id).Scan(&limitsJSON); err != nil {
+	var limitsJSON, instance string
+	if err := tx.QueryRowContext(ctx, `SELECT name, limits FROM workflow_instances WHERE id = ?`, id).
+		Scan(&instance, &limitsJSON); err != nil {
 		return err
 	}
 	var limits InstanceLimits
@@ -453,9 +454,14 @@ func (s *Store) checkEvidence(ctx context.Context, tx *sql.Tx, req *Request, sea
 	if limits.Evidence != workflow.EvidenceOIDC {
 		return nil
 	}
-	b := workflow.Binding{RequestID: req.ID, Schema: req.Scope, Seat: seat, VoteRev: rev, Scope: granted}
+	b := workflow.Binding{Instance: instance, RequestID: req.ID, Schema: req.Scope, Seat: seat, VoteRev: rev, Scope: granted}
 	if req.RequestedBy != nil {
-		b.Requester = req.RequestedBy.Name
+		var iss, sub sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT name, oidc_iss, oidc_sub FROM actors WHERE id = ?`, req.RequestedBy.ID).
+			Scan(&b.Requester, &iss, &sub); err != nil {
+			return err
+		}
+		b.ReqIssuer, b.ReqSubject = iss.String, sub.String
 	}
 	if until != nil {
 		b.DurationMS = toMS(*until) - toMS(now)
