@@ -130,7 +130,7 @@ func (s *Store) CreateStanding(ctx context.Context, owner Principal, in Standing
 		if err != nil {
 			return err
 		}
-		if err := s.checkWorkflow(ctx, tx, in); err != nil {
+		if err := s.checkWorkflow(ctx, tx, owner, "", in); err != nil {
 			return err
 		}
 		cols := standingCols(in, panel)
@@ -169,7 +169,7 @@ func (s *Store) UpdateStanding(ctx context.Context, owner Principal, key string,
 		if err != nil {
 			return err
 		}
-		if err := s.checkWorkflow(ctx, tx, in); err != nil {
+		if err := s.checkWorkflow(ctx, tx, owner, st.Workflow, in); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -245,7 +245,22 @@ func (s *Store) checkPanel(ctx context.Context, tx *sql.Tx, ownerID, clientID st
 	return ids, nil
 }
 
-func (s *Store) checkWorkflow(ctx context.Context, tx *sql.Tx, in StandingInput) error {
+// checkWorkflow guards workflow bindings. A workflow-backed standing
+// request makes executors act on its panel's say-so, so only admins may
+// create one, bind or unbind a workflow, or edit one (panel, quorum,
+// requesters, limits).
+func (s *Store) checkWorkflow(ctx context.Context, tx *sql.Tx, owner Principal, prev string, in StandingInput) error {
+	if in.Workflow == "" && prev == "" {
+		return nil
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM roles WHERE actor_id = ? AND role = ?`, owner.ID, RoleAdmin).
+		Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: only admins create or change workflow-backed standing requests", ErrForbidden)
+	}
 	if in.Workflow == "" {
 		return nil
 	}

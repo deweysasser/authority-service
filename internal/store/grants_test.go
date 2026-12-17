@@ -36,6 +36,7 @@ func workflowFixture(t *testing.T) *wfFixture {
 	f := setup(t)
 	withSealer(t, f)
 	ctx := context.Background()
+	require.NoError(t, f.s.GrantRole(ctx, AdminCLI, f.alice.ID, RoleAdmin))
 	_, err := f.s.PutInstance(ctx, AdminCLI, "prod-ssh", InstanceInput{Type: "ssh-authorized-keys", Group: "prod",
 		Limits: InstanceLimits{MaxDuration: scope.Duration(8 * time.Hour)}})
 	require.NoError(t, err)
@@ -83,12 +84,26 @@ func (f *wfFixture) grant(t *testing.T, id string) Grant {
 func TestWorkflowStandingValidation(t *testing.T) {
 	f := workflowFixture(t)
 	ctx := context.Background()
+	_, _, err := f.s.CreateClient(ctx, AdminCLI, "bob", "bobs")
+	require.NoError(t, err)
 	base := StandingInput{Client: "broker", Key: "x", Panel: []string{"alice"}, Title: "x", Workflow: "prod-ssh",
 		Scope: sshSchema(), Duration: &scope.DurationPolicy{Requested: scope.Duration(time.Hour), Required: true}}
 
+	// Only admins bind workflows: the panel decides what executors do.
+	_, err = f.s.CreateStanding(ctx, human(f.bob), StandingInput{Client: "bobs", Key: "y", Panel: []string{"bob"},
+		Title: "y", Workflow: "prod-ssh", Scope: sshSchema(), Duration: base.Duration})
+	assert.ErrorIs(t, err, ErrForbidden)
 	in := base
+	in.Workflow = ""
+	_, err = f.s.CreateStanding(ctx, human(f.bob), StandingInput{Client: "bobs", Key: "z", Panel: []string{"bob"}, Title: "z"})
+	require.NoError(t, err)
+	_, err = f.s.UpdateStanding(ctx, human(f.bob), "z", StandingInput{Panel: []string{"bob"}, Title: "z", Workflow: "prod-ssh",
+		Scope: sshSchema(), Duration: base.Duration})
+	assert.ErrorIs(t, err, ErrForbidden, "nor bolt one on later")
+
+	in = base
 	in.Workflow = "nope"
-	_, err := f.s.CreateStanding(ctx, human(f.alice), in)
+	_, err = f.s.CreateStanding(ctx, human(f.alice), in)
 	assert.ErrorIs(t, err, ErrInvalid)
 
 	in = base
