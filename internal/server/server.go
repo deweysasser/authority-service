@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/approval-service/internal/netguard"
 	"github.com/deweysasser/approval-service/internal/obs"
 	"github.com/deweysasser/approval-service/internal/store"
 )
@@ -57,7 +58,9 @@ type Config struct {
 	AutoCloseAfter time.Duration
 	// TrustProxy uses X-Forwarded-For for rate-limit keys.
 	TrustProxy bool // exactly one reverse proxy appends X-Forwarded-For
-	Version    string
+	// Guard checks webhook URLs (the dispatcher enforces it at connect).
+	Guard   netguard.Config
+	Version string
 	// Ready reports extra readiness problems (OIDC discovery, outbox).
 	Ready func(ctx context.Context) error
 }
@@ -192,6 +195,18 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /delegations/{id}/revoke", hum(s.revokeDelegation))
 
 	mux.HandleFunc("POST /agents", s.registerAgent)
+
+	mux.Handle("GET /me/channels", voter(s.listChannels))
+	mux.Handle("POST /me/channels", voter(s.createChannel))
+	mux.Handle("PATCH /me/channels/{id}", voter(s.updateChannel))
+	mux.Handle("DELETE /me/channels/{id}", voter(s.deleteChannel))
+	mux.Handle("POST /me/channels/{id}/verify", voter(s.verifyChannel))
+	mux.Handle("POST /me/channels/{id}/resend", voter(s.resendChannel))
+	mux.Handle("POST /me/channels/{id}/test", voter(s.testChannel))
+	mux.Handle("PUT /me/settings", hum(s.putSettings))
+	mux.Handle("GET /clients/{name}/callbacks", hum(s.getCallbacks))
+	mux.Handle("PUT /clients/{name}/callbacks", hum(s.putCallbacks))
+	mux.HandleFunc("POST /unsubscribe/{id}", s.unsubscribe)
 
 	mux.Handle("GET /admin/actors", hum(s.adminActors))
 	mux.Handle("POST /admin/actor/{id}/{verb}", hum(s.adminActorVerb))

@@ -524,6 +524,9 @@ func (s *Store) enqueue(ctx context.Context, tx *sql.Tx, r outboxRow) error {
 		r.priority = "normal"
 	}
 	now := toMS(s.now())
+	s.evMu.Lock()
+	s.events[tx] = append(s.events[tx], Event{Kind: EvOutbox})
+	s.evMu.Unlock()
 	_, err := tx.ExecContext(ctx, `INSERT INTO outbox (event_id, event, target, channel_id, request_id, actor_id, priority,
 		urgent, body, next_at, created_at) VALUES (?,?,?,NULLIF(?, ''),NULLIF(?, ''),NULLIF(?, ''),?,?,?,?,?)`,
 		newID(), r.event, r.target, r.channelID, r.requestID, r.actorID, r.priority, r.urgent, string(r.body), now, now)

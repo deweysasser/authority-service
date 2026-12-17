@@ -85,6 +85,8 @@ func (u *UI) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /r/{id}/vote", page(u.handleVote))
 	mux.Handle("POST /r/{id}/delegate", page(u.handleDelegate))
 	mux.Handle("POST /r/{id}/escalate", page(u.handleEscalate))
+	mux.Handle("GET /channels/{id}/verify", page(u.handleVerifyLink))
+	mux.Handle("GET /unsubscribe/{id}", open(u.handleUnsubscribePage))
 }
 
 // securityHeaders sets the headers of every UI response (spec §8).

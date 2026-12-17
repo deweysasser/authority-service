@@ -7,7 +7,9 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/deweysasser/approval-service/internal/netguard"
 	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/approval-service/internal/seal"
 	"github.com/deweysasser/approval-service/internal/store"
 )
 
@@ -47,6 +49,9 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		{store.ErrDelegationCycle, http.StatusUnprocessableEntity, "delegation-cycle"},
 		{store.ErrNotEnoughApprovers, http.StatusUnprocessableEntity, "not-enough-approvers"},
 		{store.ErrStepUp, http.StatusUnauthorized, "step-up-required"},
+		{store.ErrCallbackNotAllowed, http.StatusUnprocessableEntity, "callback-not-allowed"},
+		{seal.ErrNoKey, http.StatusUnprocessableEntity, "no-secret-key"},
+		{netguard.ErrBlocked, http.StatusUnprocessableEntity, "destination-not-allowed"},
 	} {
 		if errors.Is(err, c.target) {
 			detail := err.Error()

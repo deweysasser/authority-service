@@ -26,6 +26,7 @@ const (
 	EvGrant       EventKind = "grant"       // a workflow grant changed state (Status)
 	EvActorChange EventKind = "actor"       // an actor's state changed (Actor, Status)
 	EvRevokeAlarm EventKind = "revoke_fail" // revocation keeps failing
+	EvOutbox      EventKind = "outbox"      // an outbox row was written (listeners only; no hooks)
 )
 
 // Event is one thing that happened, recorded in the transaction that did it.

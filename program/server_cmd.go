@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,7 +17,10 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/deweysasser/approval-service/internal/auth"
+	"github.com/deweysasser/approval-service/internal/netguard"
+	"github.com/deweysasser/approval-service/internal/notify"
 	"github.com/deweysasser/approval-service/internal/obs"
+	"github.com/deweysasser/approval-service/internal/seal"
 	"github.com/deweysasser/approval-service/internal/server"
 	"github.com/deweysasser/approval-service/internal/store"
 	"github.com/deweysasser/approval-service/internal/ui"
@@ -64,6 +68,13 @@ type ServerCmd struct {
 	BootstrapAdmin       string        `env:"APPROVAL_BOOTSTRAP_ADMIN" help:"Verified email or subject that becomes admin at first sign-in while no admin exists"`
 	SessionTTL           time.Duration `default:"12h" env:"APPROVAL_SESSION_TTL" help:"Browser session lifetime"`
 
+	SecretKeyFile   string   `env:"APPROVAL_SECRET_KEY_FILE" help:"32-byte key (raw, hex or base64) sealing callback and webhook secrets and artifacts"`
+	SMTPURL         string   `name:"smtp-url" env:"APPROVAL_SMTP_URL" help:"SMTP server for email: smtps://user:pass@host:465 or smtp://host:587 (STARTTLS)"`
+	SMTPFrom        string   `name:"smtp-from" env:"APPROVAL_SMTP_FROM" help:"From address of notification email"`
+	SignalRPC       string   `name:"signal-rpc" env:"APPROVAL_SIGNAL_RPC" help:"signal-cli JSON-RPC HTTP endpoint (e.g. http://signal-cli:8080/api/v1/rpc)"`
+	SignalAccount   string   `name:"signal-account" env:"APPROVAL_SIGNAL_ACCOUNT" help:"signal-cli account number to send from"`
+	EgressAllowCIDR []string `name:"egress-allow-cidr" env:"APPROVAL_EGRESS_ALLOW_CIDR" help:"Non-public ranges callbacks and webhooks may reach (internal receivers)"`
+
 	ready func(addr string) // test hook: called with the bound address
 }
 
@@ -86,10 +97,45 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	if public == "" {
 		public = "http://" + ln.Addr().String()
 	}
+	if c.SecretKeyFile != "" {
+		k, err := seal.Load(c.SecretKeyFile)
+		if err != nil {
+			return fmt.Errorf("secret key: %w", err)
+		}
+		st.SetSealer(k)
+	} else {
+		log.Warn().Msg("no --secret-key-file: callbacks, webhooks and unsubscribe links are disabled")
+	}
+	guard := netguard.Config{}
+	for _, cidr := range c.EgressAllowCIDR {
+		p, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return fmt.Errorf("--egress-allow-cidr: %w", err)
+		}
+		guard.Allow = append(guard.Allow, p)
+	}
 	metrics := obs.New(st)
 	srv := server.New(server.Config{Store: st, PublicURL: public, Logger: log.Logger, Metrics: metrics,
 		MaxAuthAge: c.VoteMaxAuthAge, PendingActorTTL: c.PendingActorTTL, AutoCloseAfter: c.AutoCloseAfter,
-		TrustProxy: c.TrustProxy, Version: Version})
+		TrustProxy: c.TrustProxy, Version: Version, Guard: guard})
+	ncfg := notify.Config{Store: st, PublicURL: public, Guard: guard, Metrics: metrics, Logger: log.Logger,
+		Doc: func(ctx context.Context, id string) (any, error) {
+			r, err := st.Request(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			return srv.Doc(ctx, r), nil
+		}}
+	if c.SMTPURL != "" {
+		if c.SMTPFrom == "" {
+			return errors.New("--smtp-from is required with --smtp-url")
+		}
+		ncfg.Email = &notify.Email{URL: c.SMTPURL, From: c.SMTPFrom, Unsubscribe: srv.UnsubscribeURL}
+	}
+	if c.SignalRPC != "" {
+		ncfg.Signal = &notify.Signal{RPC: c.SignalRPC, Account: c.SignalAccount}
+	}
+	dispatcher := notify.New(ncfg)
 	uiCfg := ui.Config{SessionTTL: c.SessionTTL, AutoApprove: c.OIDCAutoApprove, BootstrapAdmin: c.BootstrapAdmin}
 	if c.OIDCIssuer != "" {
 		secret, err := readSecret(c.OIDCClientSecretFile)
@@ -118,6 +164,7 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	}
 
 	go srv.RunTimers(ctx)
+	go dispatcher.Run(ctx)
 	go func() { errc <- hs.Serve(ln) }()
 	log.Info().Str("listen", ln.Addr().String()).Str("public_url", public).Str("version", Version).Msg("server started")
 	if c.ready != nil {

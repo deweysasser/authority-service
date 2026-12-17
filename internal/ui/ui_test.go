@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +26,18 @@ import (
 	"github.com/deweysasser/approval-service/internal/store"
 )
 
+// offsetClock is real time plus an adjustable offset, so the IdP (real
+// time) and the store agree while tests can move the store forward.
+type offsetClock struct {
+	mu  sync.Mutex
+	off time.Duration
+}
+
+func (c *offsetClock) Now() time.Time      { c.mu.Lock(); defer c.mu.Unlock(); return time.Now().Add(c.off) }
+func (c *offsetClock) Add(d time.Duration) { c.mu.Lock(); c.off += d; c.mu.Unlock() }
+
 type uienv struct {
+	clk    *offsetClock
 	t      *testing.T
 	st     *store.Store
 	idp    *oidctest.IdP
@@ -38,7 +50,8 @@ func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 func newEnv(t *testing.T, maxAuthAge time.Duration) *uienv {
 	t.Helper()
 	ctx := context.Background()
-	st, err := store.Open(ctx, store.Config{Path: filepath.Join(t.TempDir(), "a.db")})
+	clk := &offsetClock{}
+	st, err := store.Open(ctx, store.Config{Path: filepath.Join(t.TempDir(), "a.db"), Now: clk.Now})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = st.Close() })
 	_, err = st.CreateHuman(ctx, store.AdminCLI, "alice", "")
@@ -61,7 +74,7 @@ func newEnv(t *testing.T, maxAuthAge time.Duration) *uienv {
 	ts.Config.Handler = srv.Handler()
 	ts.Start()
 	t.Cleanup(ts.Close)
-	return &uienv{t: t, st: st, idp: idp, base: base, client: cl}
+	return &uienv{t: t, st: st, idp: idp, base: base, client: cl, clk: clk}
 }
 
 func (e *uienv) browser() *http.Client {
