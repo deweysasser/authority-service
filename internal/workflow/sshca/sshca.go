@@ -60,6 +60,8 @@ type Config struct {
 	Vault         *VaultConfig        `yaml:"vault"`          // backend: vault
 	StepCA        *StepCAConfig       `yaml:"step_ca"`        // backend: step-ca
 	Principals    map[string][]string `yaml:"principals"`     // account level -> principals; "{user}" = requester name
+	UserPattern   string              `yaml:"user_pattern"`   // {user} must match this (anchored); recommended, e.g. "u-[a-z]+"
+	Reserved      []string            `yaml:"reserved"`       // more names {user} may never be, beyond the built-in system accounts
 	ForceCommand  string              `yaml:"force_command"`  // optional force-command critical option
 	SourceAddress string              `yaml:"source_address"` // optional source-address critical option (CIDR list)
 	KRL           *KRLConfig          `yaml:"krl"`
@@ -94,6 +96,7 @@ type CA struct {
 	state    string
 	now      func() time.Time
 	timeout  time.Duration
+	userRE   *regexp.Regexp // user_pattern, anchored; nil if unset
 	mu       sync.Mutex
 }
 
@@ -132,6 +135,13 @@ func (c *CA) validate() error {
 	}
 	if err := c.setupBackend(); err != nil {
 		return err
+	}
+	if cfg.UserPattern != "" {
+		re, err := regexp.Compile(`^(?:` + cfg.UserPattern + `)$`)
+		if err != nil {
+			return fmt.Errorf("user_pattern: %w", err)
+		}
+		c.userRE = re
 	}
 	if len(cfg.Principals) == 0 {
 		return errors.New("principals: at least one account is required")
@@ -296,6 +306,9 @@ func (c *CA) principals(t workflow.Task) ([]string, error) {
 			if !userRE.MatchString(t.Requester.Name) {
 				return nil, workflow.Permanentf("requester name %q can't be used as a principal", t.Requester.Name)
 			}
+			if c.userRE != nil && !c.userRE.MatchString(t.Requester.Name) {
+				return nil, workflow.Permanentf("requester name %q doesn't match this instance's user_pattern", t.Requester.Name)
+			}
 			if c.reservedPrincipal(t.Requester.Name) {
 				// A requester named "root" (or "deploy") must not get that
 				// principal through a lower level's {user}.
@@ -314,7 +327,13 @@ func (c *CA) principals(t workflow.Task) ([]string, error) {
 // literally, or a system account.
 func (c *CA) reservedPrincipal(name string) bool {
 	switch name {
-	case "root", "admin", "administrator", "toor", "daemon", "bin", "sys", "nobody":
+	case "root", "admin", "administrator", "toor", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail",
+		"news", "uucp", "proxy", "www-data", "backup", "list", "irc", "nobody", "systemd-network", "systemd-resolve",
+		"messagebus", "sshd", "syslog", "ubuntu", "ec2-user", "centos", "debian", "admin1", "operator", "git",
+		"postgres", "mysql", "redis", "nginx", "apache", "docker", "ansible", "vagrant", "jenkins", "deploy":
+		return true
+	}
+	if slices.Contains(c.cfg.Reserved, name) {
 		return true
 	}
 	for _, ps := range c.cfg.Principals {

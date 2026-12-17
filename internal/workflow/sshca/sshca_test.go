@@ -240,13 +240,14 @@ func TestConfigValidation(t *testing.T) {
 	junk := filepath.Join(dir, "junk")
 	require.NoError(t, os.WriteFile(junk, []byte("nope"), 0o600))
 	cases := map[string]string{
-		"no key":        "principals: {app: [x]}\n",
-		"missing key":   fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", filepath.Join(dir, "none")),
-		"junk key":      fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", junk),
-		"no principals": fmt.Sprintf("ca_key: %q\n", key),
-		"bad principal": fmt.Sprintf("ca_key: %q\nprincipals: {app: [\"a,b\"]}\n", key),
-		"bad source":    fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nsource_address: nope\n", key),
-		"krl no path":   fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nkrl: {publish: [x]}\n", key),
+		"no key":           "principals: {app: [x]}\n",
+		"missing key":      fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", filepath.Join(dir, "none")),
+		"junk key":         fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", junk),
+		"no principals":    fmt.Sprintf("ca_key: %q\n", key),
+		"bad principal":    fmt.Sprintf("ca_key: %q\nprincipals: {app: [\"a,b\"]}\n", key),
+		"bad source":       fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nsource_address: nope\n", key),
+		"krl no path":      fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nkrl: {publish: [x]}\n", key),
+		"bad user_pattern": fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\nuser_pattern: \"[\"\n", key),
 	}
 	if runtime.GOOS != "windows" {
 		cases["group readable"] = fmt.Sprintf("ca_key: %q\nprincipals: {app: [x]}\n", loose)
@@ -390,4 +391,21 @@ func TestKRLReconcile(t *testing.T) {
 	removed, err = f.ca.Reconcile(ctx, map[string]bool{"live": true})
 	require.NoError(t, err)
 	assert.Empty(t, removed)
+}
+
+// TestUserPatternAndReserved: with user_pattern set, {user} is only a name
+// matching it; reserved adds names it may never be.
+func TestUserPatternAndReserved(t *testing.T) {
+	f := newFixture(t, "user_pattern: \"[a-z]+-u\"\nreserved: [svc-u]\n")
+	pk, _ := userKey(t)
+	for name, ok := range map[string]bool{"alice": false, "alice-u": true, "svc-u": false, "postgres": false} {
+		tk := task(t, "g-"+name, pk, map[string]any{"account": "app"})
+		tk.Requester.Name = name
+		_, err := f.ca.Grant(context.Background(), tk)
+		if ok {
+			assert.NoError(t, err, name)
+		} else {
+			assert.True(t, workflow.IsPermanent(err), "%s: %v", name, err)
+		}
+	}
 }

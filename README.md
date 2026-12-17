@@ -195,6 +195,16 @@ instances:
       accounts: [app, deploy]
 ```
 
+`ssh-ca` `{user}` principals are the requester's name; set `user_pattern`
+(e.g. `"u-[a-z]+"`) so only names of that shape can become principals, and
+`reserved` for local accounts beyond the built-in system list.
+
+`ssh-authorized-keys` running as root edits a key file in a directory the
+account controls *as that account* (`runuser`, `setpriv` or `su`), so nothing
+the account plants there (a symlink, say) is followed with root's rights. Root
+edits in place only in a root-owned directory nobody else can write, e.g.
+`AuthorizedKeysFile /etc/ssh/keys/%u`. Locks are waited on for at most 60s.
+
 **Verified approvals** (`workflows put … --evidence`, spec §9.6): every human
 approval on that instance goes through a fresh IdP sign-in whose OIDC nonce is a
 hash of the instance, request, requester (name and IdP identity), scope

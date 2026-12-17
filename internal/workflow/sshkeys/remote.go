@@ -26,13 +26,47 @@ import (
 // It is a constant: no request-derived data is ever part of the command.
 const remoteScript = `set -eu
 umask 077
-IFS= read -r mode
-IFS= read -r path
-IFS= read -r owner
-IFS= read -r n
+if [ -n "${AP_ASUSER:-}" ]; then
+  mode=$AP_MODE; path=$AP_PATH; owner=$AP_OWNER; n=$AP_N
+else
+  IFS= read -r mode
+  IFS= read -r path
+  IFS= read -r owner
+  IFS= read -r n
+fi
 case "$mode" in drop|keep) ;; *) echo "bad mode" >&2; exit 2 ;; esac
 case "$n" in ''|*[!0-9]*) echo "bad count" >&2; exit 2 ;; esac
 case "$path" in /*) ;; *) echo "path must be absolute" >&2; exit 2 ;; esac
+case "$owner" in ''|-*|*[!A-Za-z0-9_.-]*) echo "bad account" >&2; exit 2 ;; esac
+dir=$(dirname -- "$path")
+base=$(basename -- "$path")
+case "$base" in ''|.|..) echo "bad path" >&2; exit 2 ;; esac
+uidof() { stat -c %u -- "$1" 2>/dev/null || stat -f %u -- "$1"; }
+# safe_for_root: d is a root-owned directory no one else may write, so
+# no one but root can swap anything inside it.
+safe_for_root() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ "$(uidof "$1")" = 0 ] &&
+    [ -z "$(find "$1" -maxdepth 0 \( -perm -0002 -o -perm -0020 \) -print)" ]
+}
+# As root for another account, a key file in a directory that account
+# controls is edited as the account: no symlink it plants can then reach
+# anything it couldn't already. Root edits in place only inside a
+# root-owned directory (AuthorizedKeysFile /etc/ssh/keys/%u, say).
+if [ "$(id -u)" = 0 ] && [ "$owner" != root ] && [ -z "${AP_ASUSER:-}" ]; then
+  d=$dir
+  if [ ! -e "$d" ]; then d=$(dirname -- "$d"); fi
+  if ! safe_for_root "$d"; then
+    export AP_ASUSER=1 AP_MODE="$mode" AP_PATH="$path" AP_OWNER="$owner" AP_N="$n" AP_SCRIPT="$0"
+    cd /
+    if command -v runuser >/dev/null 2>&1; then
+      exec runuser -u "$owner" -- sh -c "$AP_SCRIPT" "$AP_SCRIPT"
+    elif command -v setpriv >/dev/null 2>&1; then
+      exec setpriv --reuid="$(id -u -- "$owner")" --regid="$(id -g -- "$owner")" --init-groups -- sh -c "$AP_SCRIPT" "$AP_SCRIPT"
+    else
+      exec su -s /bin/sh -c 'exec sh -c "$AP_SCRIPT" "$AP_SCRIPT"' -- "$owner"
+    fi
+  fi
+fi
 tmp=
 work=$(mktemp -d)
 trap 'rm -rf "$work"; if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
@@ -45,41 +79,18 @@ while [ "$i" -lt "$n" ]; do
   i=$((i + 1))
 done
 cat > "$work/new"
-dir=$(dirname -- "$path")
-base=$(basename -- "$path")
-case "$base" in ''|.|..) echo "bad path" >&2; exit 2 ;; esac
-asroot=0
-if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then asroot=1; fi
-uidof() { stat -c %u -- "$1" 2>/dev/null || stat -f %u -- "$1"; }
 # Work from inside the directory: once there, a symlink swapped onto the
-# path can't redirect anything. As root, the directory reached must be the
-# account's own, so a swap before the cd is refused too.
+# path can't redirect anything.
 if [ ! -d "$dir" ]; then
   if [ ! -s "$work/new" ]; then exit 0; fi
-  parent=$(dirname -- "$dir")
-  name=$(basename -- "$dir")
-  if [ ! -d "$parent" ]; then
-    # As the account itself nothing crosses a privilege boundary; as root
-    # only the last level (e.g. ~/.ssh) is ever created.
-    if [ "$asroot" = 1 ]; then echo "refusing: $parent does not exist" >&2; exit 4; fi
-    mkdir -p -- "$parent"
-  fi
-  cd -P -- "$parent"
-  if [ "$asroot" = 1 ]; then
-    pu=$(uidof .)
-    if [ "$pu" != 0 ] && [ "$pu" != "$(id -u -- "$owner")" ]; then
-      echo "refusing: $parent is not owned by $owner or root" >&2; exit 4
-    fi
-  fi
-  mkdir -m 700 -- "$name"
-  if [ "$asroot" = 1 ]; then chown -h -- "$owner" "$name"; fi
-  cd -P -- "$name"
+  mkdir -p -- "$(dirname -- "$dir")"
+  cd -P -- "$(dirname -- "$dir")"
+  mkdir -m 700 -- "$(basename -- "$dir")"
+  if [ "$(id -u)" = 0 ] && [ "$owner" != root ]; then chown -h -- "$owner" "$(basename -- "$dir")"; fi
+  cd -P -- "$(basename -- "$dir")"
 else
   if [ -L "$dir" ]; then echo "refusing to follow a symlink: $dir" >&2; exit 4; fi
   cd -P -- "$dir"
-fi
-if [ "$asroot" = 1 ] && [ "$(uidof .)" != "$(id -u -- "$owner")" ]; then
-  echo "refusing: $dir is not owned by $owner" >&2; exit 4
 fi
 for f in "$base" "$base.lock"; do
   if [ -L "$f" ]; then echo "refusing to follow a symlink: $dir/$f" >&2; exit 4; fi
@@ -129,7 +140,8 @@ func shellQuote(s string) string {
 }
 
 // remoteCommand is the single command string ssh runs on the host.
-var remoteCommand = "sh -c " + shellQuote(remoteScript)
+// The script is also its own $0, so it can re-run itself as the account.
+var remoteCommand = "sh -c " + shellQuote(remoteScript) + " " + shellQuote(remoteScript)
 
 // remoteEditor edits a file on a host with one ssh invocation.
 type remoteEditor struct {

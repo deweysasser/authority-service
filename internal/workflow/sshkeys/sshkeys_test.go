@@ -432,29 +432,29 @@ func TestRefusesSymlinks(t *testing.T) {
 	})
 }
 
-// TestRemoteAsRootChecksOwner: running as root, the script edits only a
-// directory owned by the target account (a swapped ~/.ssh pointing at
-// another account's directory is refused). A fake id makes it "root".
-func TestRemoteAsRootChecksOwner(t *testing.T) {
+// TestRemoteAsRootDropsToAccount: as root, a key file in a directory the
+// account controls is edited as the account (runuser), so a symlink it
+// plants can't make root read or write elsewhere. Fake id and runuser
+// stand in for root.
+func TestRemoteAsRootDropsToAccount(t *testing.T) {
 	bin := t.TempDir()
-	uid := strconv.Itoa(os.Getuid())
-	fakeID := func(acctUID string) {
-		script := "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ]; then echo 0; else echo " + acctUID + "; fi\n"
-		require.NoError(t, os.WriteFile(filepath.Join(bin, "id"), []byte(script), 0o755))
+	logf := filepath.Join(bin, "runuser.log")
+	fake := map[string]string{
+		// root until runuser has dropped privileges
+		"id": "#!/bin/sh\nif [ \"$1\" = -u ] && [ $# -eq 1 ] && [ -z \"${AP_ASUSER:-}\" ]; then echo 0; else echo " +
+			strconv.Itoa(os.Getuid()) + "; fi\n",
+		"runuser": "#!/bin/sh\necho \"$2\" >> " + logf + "\nshift 3\nexec \"$@\"\n",
+	}
+	for name, script := range fake {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755))
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	f := newFixture(t, true, "")
-	dir := filepath.Dir(f.file("db-2", "deploy"))
-	require.NoError(t, os.MkdirAll(dir, 0o700))
 	tk := task(t, "g1", pubKey(t), map[string]any{"hosts": []string{"db-2"}, "account": "deploy"})
-
-	fakeID("4242") // the account isn't the directory's owner: as if ~/.ssh were swapped
 	_, err := f.k.Grant(context.Background(), tk)
-	require.ErrorContains(t, err, "not owned by deploy")
-	assert.Empty(t, f.read(t, "db-2", "deploy"))
-
-	fakeID(uid) // the directory is the account's own
-	_, err = f.k.Grant(context.Background(), tk)
 	require.NoError(t, err)
 	assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
+	b, err := os.ReadFile(logf)
+	require.NoError(t, err, "the edit ran through runuser")
+	assert.Equal(t, "deploy\n", string(b))
 }
