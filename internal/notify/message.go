@@ -100,7 +100,7 @@ func render(n store.Notice, publicURL string, includeSummary bool) Message {
 	case n.RequestID != "":
 		m.URL = base + "/r/" + n.RequestID
 	case n.Standing != "":
-		m.URL = base + "/delegations"
+		m.URL = base + "/my/delegations"
 	}
 	head := headline(n)
 	title := clean(n.Title)

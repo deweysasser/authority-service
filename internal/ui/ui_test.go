@@ -47,7 +47,7 @@ type uienv struct {
 
 func raw(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 
-func newEnv(t *testing.T, maxAuthAge time.Duration) *uienv {
+func newEnv(t *testing.T, maxAuthAge time.Duration, opts ...func(*Config)) *uienv {
 	t.Helper()
 	ctx := context.Background()
 	clk := &offsetClock{}
@@ -69,7 +69,11 @@ func newEnv(t *testing.T, maxAuthAge time.Duration) *uienv {
 	o, err := auth.NewOIDC(ctx, auth.OIDCConfig{Issuer: idp.URL, ClientID: idp.ClientID, ClientSecret: "s",
 		RedirectURL: base + "/auth/callback"})
 	require.NoError(t, err)
-	u := New(srv, Config{OIDC: o, AutoApprove: []string{"groups=approvers"}})
+	cfg := Config{OIDC: o, AutoApprove: []string{"groups=approvers"}}
+	for _, f := range opts {
+		f(&cfg)
+	}
+	u := New(srv, cfg)
 	srv.Mount(u.Mount)
 	ts.Config.Handler = srv.Handler()
 	ts.Start()

@@ -1,0 +1,9 @@
+{{define "content"}}{{$d := .Data}}
+<h1>New standing request</h1>
+{{template "notice" $d}}
+<p class="muted">A standing request is a named class of requests: the client, the panel, the most that may be asked for, and who may ask. Everyone on the panel must accept the client.</p>
+<form method="post" action="/standing-requests/new" class="stack">{{template "csrf" .CSRF}}
+  <textarea name="policy" rows="22" spellcheck="false" class="mono">{{$d.Policy}}</textarea>
+  <div class="actions"><button type="submit">Create</button><a class="button secondary" href="/standing-requests">Cancel</a></div>
+</form>
+{{end}}

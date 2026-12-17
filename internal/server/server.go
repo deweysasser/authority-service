@@ -117,6 +117,9 @@ func (s *Server) PublicURL() string { return s.cfg.PublicURL }
 // MaxAuthAge returns the server-wide step-up age.
 func (s *Server) MaxAuthAge() time.Duration { return s.cfg.MaxAuthAge }
 
+// Guard is the egress guard configuration.
+func (s *Server) Guard() netguard.Config { return s.cfg.Guard }
+
 // RequestURL is the approval page of a request.
 func (s *Server) RequestURL(id string) string { return s.cfg.PublicURL + "/r/" + id }
 

@@ -1,0 +1,27 @@
+{{define "content"}}{{$d := .Data}}{{$s := $d.S}}
+<h1>{{$s.Title}}</h1>
+{{template "notice" $d}}
+<p class="muted">Ask the panel ({{$s.Quorum}} of {{len $s.Panel}}: {{range $i, $p := $s.Panel}}{{if $i}}, {{end}}{{$p.Name}}{{end}}). You can't approve your own request.</p>
+<form method="post" action="/s/{{$s.Key}}/new" class="card stack">{{template "csrf" .CSRF}}
+  <input type="hidden" name="idem" value="{{if $d.Form}}{{else}}{{end}}">
+  <fieldset><legend>What you need</legend>
+  {{range $d.Fields}}{{$f := .Field}}
+    <div class="field"><div><strong>{{or $f.Label $f.Name}}</strong></div>
+    {{if eq $f.Type "set"}}{{range .Items}}<label class="check"><input type="checkbox" name="f.{{$f.Name}}" value="{{.Key}}"{{if .Checked}} checked{{end}}> <span>{{or .Label .Key}}</span></label>{{end}}
+    {{else if eq $f.Type "level"}}<select name="f.{{$f.Name}}">{{range .Levels}}<option{{if .Selected}} selected{{end}}>{{.Value}}</option>{{end}}</select>
+    {{else if eq $f.Type "number"}}<input type="number" name="f.{{$f.Name}}" value="{{.Number}}" max="{{.Max}}" step="any"> {{$f.Unit}} <span class="requested">at most {{.Max}}</span>
+    {{else if eq $f.Type "flag"}}{{if .FlagAsked}}<input type="hidden" name="f.{{$f.Name}}" value="off"><label class="check"><input type="checkbox" name="f.{{$f.Name}}" value="on"{{if .Flag}} checked{{end}}> <span>yes</span></label>{{end}}
+    {{else}}<code class="wrap">{{.Text}}</code>{{end}}
+    </div>
+  {{end}}
+  </fieldset>
+  {{if $d.NeedKey}}<label>Public key <textarea name="public_key" rows="2" required spellcheck="false" placeholder="ssh-ed25519 AAAA…">{{$d.PublicKey}}</textarea></label>{{end}}
+  {{if $s.Duration}}<fieldset><legend>For how long</legend>
+    <label class="check"><input type="radio" name="duration" value="requested" checked> <span>{{$d.Max}} (the most)</span></label>
+    {{range $d.Presets}}<label class="check"><input type="radio" name="duration" value="{{.}}"> <span>{{.}}</span></label>{{end}}
+    <label class="check"><input type="radio" name="duration" value="custom"> <span>other</span></label> <input name="duration_custom" size="8" placeholder="90m" aria-label="Custom duration">
+  </fieldset>{{end}}
+  <label>Why <textarea name="justification" rows="4" required maxlength="8000" placeholder="Ticket, incident, what you'll do (markdown)">{{$d.Justification}}</textarea></label>
+  <div class="actions"><button type="submit">Ask</button></div>
+</form>
+{{end}}

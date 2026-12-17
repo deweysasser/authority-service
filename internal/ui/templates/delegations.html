@@ -1,0 +1,26 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Delegations</h1>
+{{template "notice" $d}}
+<p class="muted">A delegate votes your seat for you; you can still vote it yourself. Delegation is visible to everyone on the request.</p>
+<section class="card"><h2>I delegated</h2>
+{{if $d.Out}}<table class="data"><thead><tr><th>What</th><th>To</th><th>Since</th><th></th></tr></thead><tbody>
+{{range $d.Out}}<tr><td>{{.ScopeKind}} <strong>{{.ScopeName}}</strong>{{with .Note}} <span class="muted">“{{.}}”</span>{{end}}</td><td>{{template "ref" .Delegate}}</td><td>{{ago .CreatedAt}}</td>
+<td>{{if not .RevokedAt}}<form method="post" action="/my/delegations/{{.ID}}/revoke" class="inline">{{template "csrf" $.CSRF}}<button class="link danger" type="submit">Revoke</button></form>{{else}}<span class="muted">revoked</span>{{end}}</td></tr>{{end}}
+</tbody></table>{{else}}<p class="muted">None.</p>{{end}}
+</section>
+<section class="card"><h2>Delegated to me</h2>
+{{if $d.In}}<table class="data"><thead><tr><th>What</th><th>From</th><th>Since</th><th></th></tr></thead><tbody>
+{{range $d.In}}<tr><td>{{.ScopeKind}} <strong>{{.ScopeName}}</strong>{{with .Note}} <span class="muted">“{{.}}”</span>{{end}}</td><td>{{template "ref" .Delegator}}</td><td>{{ago .CreatedAt}}</td>
+<td>{{if not .RevokedAt}}<form method="post" action="/my/delegations/{{.ID}}/revoke" class="inline">{{template "csrf" $.CSRF}}<button class="link danger" type="submit">Hand back</button></form>{{end}}</td></tr>{{end}}
+</tbody></table>{{else}}<p class="muted">None.</p>{{end}}
+</section>
+{{if $d.Panels}}
+<section class="card"><h2>Delegate a standing request</h2>
+<form method="post" action="/my/delegations/new" class="row">{{template "csrf" .CSRF}}
+  <label>Standing request <select name="standing">{{range $d.Panels}}<option value="{{.Key}}">{{.Key}} — {{.Title}}</option>{{end}}</select></label>
+  <label>To <input name="to" required placeholder="name"></label>
+  <label>Note <input name="note" maxlength="500"></label>
+  <button type="submit">Delegate</button>
+</form></section>
+{{end}}
+{{end}}

@@ -8,6 +8,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/deweysasser/approval-service/internal/scope"
 )
 
 //go:embed templates
@@ -53,6 +55,7 @@ func (u *UI) funcs() template.FuncMap {
 		"join":  strings.Join,
 		"add":   func(a, b int) int { return a + b },
 		"list":  func(s ...string) []string { return s },
+		"durOf": func(d scope.Duration) time.Duration { return time.Duration(d) },
 	}
 }
 

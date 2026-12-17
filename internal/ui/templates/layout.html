@@ -17,6 +17,12 @@
   {{- if .User}}
   <nav aria-label="Main">
     <a href="/inbox"{{if or (eq .Active "inbox") (eq .Active "request")}} aria-current="page"{{end}}>Inbox</a>
+    <a href="/standing-requests"{{if or (eq .Active "standing") (eq .Active "standing_detail") (eq .Active "standing_new") (eq .Active "case")}} aria-current="page"{{end}}>Standing</a>
+    <a href="/my/delegations"{{if eq .Active "delegations"}} aria-current="page"{{end}}>Delegations</a>
+    <a href="/clients"{{if eq .Active "clients"}} aria-current="page"{{end}}>Clients</a>
+    <a href="/notifications"{{if eq .Active "notifications"}} aria-current="page"{{end}}>Notifications</a>
+    {{- if .Nav.ActorAdmin}}<a href="/actors"{{if eq .Active "actors"}} aria-current="page"{{end}}>Actors</a>{{end}}
+    {{- if .Nav.ViewAll}}<a href="/dashboard"{{if eq .Active "dashboard"}} aria-current="page"{{end}}>Dashboard</a><a href="/audit"{{if eq .Active "audit"}} aria-current="page"{{end}}>Audit</a>{{end}}
   </nav>
   <div class="who">
     <span>{{.User}}</span>
@@ -33,6 +39,8 @@
 </body>
 </html>
 {{- end}}
+
+{{define "notice"}}{{with .Notice}}<p class="notice" role="status">{{.}}</p>{{end}}{{with .Error}}<p class="notice error" role="alert">{{.}}</p>{{end}}{{end}}
 
 {{define "csrf"}}<input type="hidden" name="csrf" value="{{.}}">{{end}}
 

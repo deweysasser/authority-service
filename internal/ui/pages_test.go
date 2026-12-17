@@ -1,0 +1,156 @@
+package ui
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/deweysasser/approval-service/internal/auth/oidctest"
+	"github.com/deweysasser/approval-service/internal/store"
+)
+
+// TestFullFlowNoCLI is phase 5's exit criterion: everything through the
+// web UI.
+func TestFullFlowNoCLI(t *testing.T) {
+	e := newEnv(t, 0, func(c *Config) { c.BootstrapAdmin = "dana@example.com"; c.AutoApprove = nil })
+	ctx := context.Background()
+
+	// The bootstrap admin signs in.
+	dana := e.browser()
+	page := e.signIn(dana)
+	assert.Contains(t, page, `href="/actors"`, "admin sees administration")
+
+	// Erin signs in and waits; Dana approves her.
+	e.idp.SetUser(oidctest.User{Subject: "erin", PreferredUsername: "erin", Email: "erin@example.com", EmailVerified: true})
+	erin := e.browser()
+	code, body, _ := e.get(erin, "/inbox")
+	require.Equal(t, http.StatusForbidden, code)
+	assert.Contains(t, body, "Waiting for approval")
+	erinA, err := e.st.ActorByName(ctx, "erin")
+	require.NoError(t, err)
+	_, page, _ = e.get(dana, "/actors?state=pending")
+	assert.Contains(t, page, "erin")
+	code, _, _ = e.post(dana, "/actors/"+erinA.ID+"/state", url.Values{"csrf": {csrfOf(t, page)}, "verb": {"approve"}})
+	require.Equal(t, http.StatusOK, code)
+	code, _, _ = e.get(erin, "/inbox")
+	require.Equal(t, http.StatusOK, code, "erin is in")
+
+	// Erin can't reach administration.
+	for _, p := range []string{"/actors", "/audit", "/dashboard"} {
+		code, _, _ = e.get(erin, p)
+		assert.Equal(t, http.StatusNotFound, code, p)
+	}
+
+	// Dana creates a client; the token is shown once.
+	_, page, _ = e.get(dana, "/clients")
+	code, page, _ = e.post(dana, "/clients/new", url.Values{"csrf": {csrfOf(t, page)}, "name": {"deploy-broker"}})
+	require.Equal(t, http.StatusOK, code)
+	require.Regexp(t, `apc_[A-Za-z0-9_-]+`, page)
+
+	// Erin accepts the client so she can sit on the panel.
+	_, page, _ = e.get(erin, "/clients")
+	code, _, _ = e.post(erin, "/clients/accept", url.Values{"csrf": {csrfOf(t, page)}, "name": {"deploy-broker"}})
+	require.Equal(t, http.StatusOK, code)
+	_, page, _ = e.get(erin, "/clients")
+	assert.Contains(t, page, "owned by dana")
+
+	// Dana creates a standing request anyone may file.
+	policy := `{"client": "deploy-broker", "key": "prod-sudo", "title": "sudo on prod", "question": "Allow?",
+	  "panel": ["dana", "erin"], "quorum": 1, "veto": false,
+	  "scope": {"fields": [{"name": "hosts", "type": "set", "items": [{"key": "db-1"}, {"key": "db-2"}], "requested": ["db-1", "db-2"]}]},
+	  "duration": {"requested": "4h", "required": true}, "requesters": {"humans": ["*"]}}`
+	_, page, _ = e.get(dana, "/standing-requests/new")
+	code, page, u := e.post(dana, "/standing-requests/new", url.Values{"csrf": {csrfOf(t, page)}, "policy": {policy}})
+	require.Equal(t, http.StatusOK, code, page)
+	assert.Equal(t, "/standing-requests/prod-sudo", u.Path)
+	code, page, _ = e.post(dana, "/standing-requests/new", url.Values{"csrf": {csrfOf(t, page)}, "policy": {"{nope"}})
+	assert.Equal(t, http.StatusUnprocessableEntity, code)
+	assert.Contains(t, page, "{nope", "the policy comes back for fixing")
+
+	// Erin files a case for db-2 for one hour.
+	code, page, _ = e.get(erin, "/s/prod-sudo/new")
+	require.Equal(t, http.StatusOK, code)
+	code, page, u = e.post(erin, "/s/prod-sudo/new", url.Values{"csrf": {csrfOf(t, page)}, "f.hosts": {"db-2"},
+		"duration": {"1h"}, "justification": {"INC-7 replication lag"}})
+	require.Equal(t, http.StatusOK, code, page)
+	require.True(t, strings.HasPrefix(u.Path, "/r/"))
+	reqID := strings.TrimPrefix(u.Path, "/r/")
+	assert.NotContains(t, page, `class="approve"`, "erin can't approve her own request")
+
+	// Dana approves it on the page.
+	_, page, _ = e.get(dana, "/r/"+reqID)
+	code, _, _ = e.post(dana, "/r/"+reqID+"/vote", url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"},
+		"choice": {"approve"}, "f.hosts": {"db-2"}, "duration": {"requested"}})
+	require.Equal(t, http.StatusOK, code)
+	got, err := e.st.Request(ctx, reqID)
+	require.NoError(t, err)
+	require.NotNil(t, got.Result)
+	assert.Equal(t, "approved", got.Result.Status)
+	assert.JSONEq(t, `["db-2"]`, string(got.Result.Scope["hosts"]))
+
+	// Dana delegates the standing request to erin, then revokes it.
+	_, page, _ = e.get(dana, "/my/delegations")
+	code, page, _ = e.post(dana, "/my/delegations/new", url.Values{"csrf": {csrfOf(t, page)}, "standing": {"prod-sudo"},
+		"to": {"erin"}, "note": {"vacation"}})
+	require.Equal(t, http.StatusOK, code, page)
+	assert.Contains(t, page, "vacation")
+	id := regexp.MustCompile(`/my/delegations/([^/]+)/revoke`).FindStringSubmatch(page)
+	require.NotNil(t, id, "a revoke button")
+
+	// Notifications: add a Signal channel; it waits for its code.
+	_, page, _ = e.get(dana, "/notifications")
+	code, page, _ = e.post(dana, "/notifications/add", url.Values{"csrf": {csrfOf(t, page)}, "kind": {"signal"},
+		"address": {"+15551234567"}, "min_priority": {"normal"}, "summary": {"on"}})
+	require.Equal(t, http.StatusOK, code)
+	assert.Contains(t, page, "Code from Signal")
+	code, page, _ = e.post(dana, "/notifications/add", url.Values{"csrf": {csrfOf(t, page)}, "kind": {"signal"},
+		"address": {"555"}})
+	assert.Equal(t, http.StatusUnprocessableEntity, code)
+	assert.Contains(t, page, "E.164")
+
+	// The email from the IdP is verified at once.
+	code, page, _ = e.post(erin, "/notifications/add", url.Values{"csrf": {csrfOf(t, mustGet(t, e, erin, "/notifications"))},
+		"kind": {"email"}, "address": {"erin@example.com"}})
+	require.Equal(t, http.StatusOK, code)
+	assert.Contains(t, page, "Added and verified.")
+
+	// Admin pages render.
+	for _, p := range []string{"/audit", "/audit?action=request.", "/dashboard", "/standing-requests", "/standing-requests/prod-sudo",
+		"/inbox?tab=history", "/inbox?tab=open", "/inbox?tab=delegated"} {
+		code, body, _ := e.get(dana, p)
+		assert.Equal(t, http.StatusOK, code, "%s: %s", p, body)
+	}
+}
+
+func mustGet(t *testing.T, e *uienv, c *http.Client, p string) string {
+	code, body, _ := e.get(c, p)
+	require.Equal(t, http.StatusOK, code, body)
+	return body
+}
+
+func TestStandingNotVisibleToStrangers(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	dana := e.browser()
+	e.signIn(dana)
+	require.NoError(t, e.st.AcceptClient(ctx, store.AdminCLI, "dana", "broker"))
+	a, _ := e.st.ActorByName(ctx, "alice")
+	_, err := e.st.CreateStanding(ctx, store.Principal{Kind: "human", ID: a.ID, Name: "alice"}, store.StandingInput{
+		Client: "broker", Key: "secret-thing", Panel: []string{"dana"}, Title: "t"})
+	require.NoError(t, err)
+	e.idp.SetUser(oidctest.User{Subject: "zed", PreferredUsername: "zed", Groups: []string{"approvers"}})
+	zed := e.browser()
+	e.signIn(zed)
+	code, _, _ := e.get(zed, "/standing-requests/secret-thing")
+	assert.Equal(t, http.StatusNotFound, code)
+	code, _, _ = e.get(zed, "/s/secret-thing/new")
+	assert.Equal(t, http.StatusNotFound, code)
+	code, _, _ = e.get(dana, "/standing-requests/secret-thing")
+	assert.Equal(t, http.StatusOK, code, "panel members see it")
+}

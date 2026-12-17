@@ -1,0 +1,25 @@
+{{define "content"}}{{$d := .Data}}{{$s := $d.S}}
+<header class="row title"><h1><code>{{$s.Key}}</code> {{$s.Title}}</h1>{{if $s.Archived}}<span class="badge state-closed">archived</span>{{end}}</header>
+{{template "notice" $d}}
+<section class="card">
+<dl class="facts">
+  <dt>Client</dt><dd>{{$s.Client.Name}}</dd>
+  <dt>Owner</dt><dd>{{$s.Owner.Name}}</dd>
+  <dt>Panel</dt><dd>{{$s.Quorum}} of {{len $s.Panel}}{{if $s.Veto}}, any reject vetoes{{end}}: {{range $i, $p := $s.Panel}}{{if $i}}, {{end}}{{$p.Name}}{{end}}</dd>
+  {{with $s.Duration}}<dt>Longest</dt><dd>{{dur (durOf .Requested)}}{{if .Required}} (required){{end}}</dd>{{end}}
+  {{with $s.Requesters}}<dt>Requesters</dt><dd>{{with .Humans}}humans: {{join . ", "}} {{end}}{{with .Agents}}agents: {{join . ", "}} {{end}}{{range $k, $v := .Claims}}{{$k}} ∈ {{join $v ", "}} {{end}}</dd>{{end}}
+  {{with $s.Workflow}}<dt>Workflow</dt><dd><code>{{.}}</code></dd>{{end}}
+</dl>
+{{with $s.Description}}<div class="why">{{md .}}</div>{{end}}
+{{if and $s.Requesters (not $s.Archived)}}<p><a class="button" href="/s/{{$s.Key}}/new">Request this</a> <span class="muted small">Share this link with requesters: <code>/s/{{$s.Key}}/new</code></span></p>{{end}}
+</section>
+{{if and $d.Owner (not $s.Archived)}}
+<section class="card"><h2>Policy</h2>
+<form method="post" action="/standing-requests/{{$s.Key}}/edit" class="stack">{{template "csrf" .CSRF}}
+  <textarea name="policy" rows="18" spellcheck="false" class="mono">{{$d.Policy}}</textarea>
+  <div class="actions"><button type="submit">Save</button></div>
+</form>
+<form method="post" action="/standing-requests/{{$s.Key}}/archive">{{template "csrf" .CSRF}}<button type="submit" class="danger">Archive</button> <span class="muted small">Stops new requests; open ones continue.</span></form>
+</section>
+{{end}}
+{{end}}

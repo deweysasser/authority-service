@@ -1,0 +1,32 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Clients</h1>
+{{template "notice" $d}}
+{{with $d.Token}}<div class="card warnbox"><p><strong>Token for {{$d.TokenFor}}</strong> — shown once. Give it to the client as <code>APPROVAL_TOKEN</code>.</p><code class="token">{{.}}</code></div>{{end}}
+{{with $d.CallbackSecret}}<div class="card warnbox"><p><strong>Callback signing secret for {{$d.TokenFor}}</strong> — shown once.</p><code class="token">{{.}}</code></div>{{end}}
+<p class="muted">A client is a program that asks for approval. Nobody can be asked by a client they haven't accepted.</p>
+<section class="card"><h2>Mine</h2>
+{{range $d.Owned}}
+  <div class="field"><strong>{{.Name}}</strong>{{if .Revoked}} <span class="badge state-rejected">revoked</span>{{else}}{{if .Accepted}} <span class="muted small">(you accept it)</span>{{end}}{{end}}
+  {{if not .Revoked}}
+  <form method="post" action="/clients/{{.Name}}/callbacks" class="stack">{{template "csrf" $.CSRF}}
+    <label>Callback URL prefixes (https, one per line){{if not $d.Keyed}} — <span class="notice">needs --secret-key-file on the server</span>{{end}}
+      <textarea name="allow" rows="2" spellcheck="false">{{join .Allow "\n"}}</textarea></label>
+    <div class="row"><label class="check"><input type="checkbox" name="rotate"> <span>new signing secret</span></label><button type="submit" class="button secondary">Save</button></div>
+  </form>
+  <form method="post" action="/clients/{{.Name}}/revoke" class="inline">{{template "csrf" $.CSRF}}<button class="link danger" type="submit">Revoke client</button></form>
+  {{end}}
+  </div>
+{{else}}<p class="muted">None.</p>{{end}}
+<form method="post" action="/clients/new" class="row">{{template "csrf" .CSRF}}
+  <label>New client <input name="name" required pattern="[a-z][a-z0-9._-]*" placeholder="deploy-broker"></label><button type="submit">Create</button>
+</form>
+</section>
+<section class="card"><h2>I accept requests from</h2>
+{{range $d.Accepted}}<div class="row compact"><span><strong>{{.Name}}</strong> <span class="muted">owned by {{.Owner.Name}}</span></span>
+  <form method="post" action="/clients/{{.Name}}/unaccept" class="inline">{{template "csrf" $.CSRF}}<button class="link danger" type="submit">Stop accepting</button></form></div>
+{{else}}<p class="muted">None.</p>{{end}}
+<form method="post" action="/clients/accept" class="row">{{template "csrf" .CSRF}}
+  <label>Accept client <input name="name" required placeholder="client name"></label><button type="submit" class="button secondary">Accept</button>
+</form>
+</section>
+{{end}}

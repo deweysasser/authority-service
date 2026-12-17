@@ -217,3 +217,4 @@ nav.tabs { display: flex; gap: 1rem; border-bottom: 1px solid var(--border); mar
 nav.tabs a { text-decoration: none; color: var(--muted); padding: 0.3rem 0; }
 nav.tabs a[aria-current="page"] { color: var(--fg); border-bottom: 2px solid var(--accent); }
 .warnbox { border: 1px solid var(--warn); border-radius: 6px; padding: 0.5rem 0.75rem; }
+textarea.mono { font-family: var(--mono); font-size: 0.9em; width: 100%; }

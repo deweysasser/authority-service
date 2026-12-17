@@ -86,6 +86,7 @@ func (u *UI) Mount(mux *http.ServeMux) {
 	mux.Handle("POST /r/{id}/delegate", page(u.handleDelegate))
 	mux.Handle("POST /r/{id}/escalate", page(u.handleEscalate))
 	mux.Handle("GET /channels/{id}/verify", page(u.handleVerifyLink))
+	u.mountPages(mux, page)
 	mux.Handle("GET /unsubscribe/{id}", open(u.handleUnsubscribePage))
 }
 
