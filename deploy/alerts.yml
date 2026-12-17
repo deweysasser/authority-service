@@ -1,0 +1,89 @@
+# vmalert / Prometheus-compatible alert rules for the approval service.
+# Metric names come from the server's /metrics endpoint (internal/obs,
+# internal/notify). Rules marked SPEC-ONLY reference metrics named in spec
+# §12 that the server does not export yet; they evaluate to nothing until it
+# does.
+groups:
+  - name: approval
+    interval: 1m
+    rules:
+      - alert: ApprovalServerDown
+        expr: up{job="approval"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "approval server is not being scraped"
+
+      # SPEC-ONLY (§12, workflows/executors not implemented yet). A grant
+      # that cannot be revoked outlives its approval.
+      - alert: ApprovalGrantRevokeFailed
+        expr: approval_grants_revoke_failed > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} grant(s) are failing to revoke"
+          description: "Access is outliving its approval. Check the executor for the instance."
+
+      # Outbox rows that exhausted retries (permanent error or older than
+      # 24h). Gauge from the database: it does not reset on restart.
+      - alert: ApprovalOutboxFailuresGrowing
+        expr: delta(approval_outbox_failed[30m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Notifications or callbacks are failing permanently"
+          description: "approval_outbox_failed rose by {{ $value }} in 30m. See notify.failed log events."
+
+      - alert: ApprovalNotificationsFailing
+        expr: sum by (channel) (increase(approval_notifications_total{result="failed"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.channel }} notifications are failing"
+          description: "Check SMTP / signal-cli / webhook receivers. Approvers may not know they have requests."
+
+      # Retries are normal in moderation; sustained retries mean a channel is down.
+      - alert: ApprovalNotificationsRetrying
+        expr: sum by (channel) (rate(approval_notifications_total{result="retry"}[15m])) > 0.05
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.channel }} notifications keep retrying"
+
+      - alert: ApprovalCallbacksFailing
+        expr: |
+          increase(approval_callbacks_total{result="failed"}[30m]) > 0
+            or rate(approval_callbacks_total{result="retry"}[15m]) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Asker callbacks are failing"
+          description: "Askers relying on callbacks are not hearing results. Check the receivers and their allowlist entries."
+
+      - alert: ApprovalOutboxBacklog
+        expr: approval_outbox_pending > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} outbox rows waiting for delivery"
+
+      - alert: ApprovalRequestStale
+        expr: approval_requests_oldest_pending_seconds > 24 * 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A request has been pending for over 24h"
+          description: "Oldest pending: {{ $value | humanizeDuration }}. Approvers may be unreachable."
+
+      - alert: ApprovalPendingActors
+        expr: sum(approval_actors{state="pending"}) > 0
+        for: 24h
+        labels:
+          severity: info
+        annotations:
+          summary: "Actors have been waiting for admin approval for over a day"

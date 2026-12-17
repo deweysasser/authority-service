@@ -1,0 +1,46 @@
+# Ship approval container logs to VictoriaLogs.
+#
+# The server writes zerolog JSONL on stderr (one object per line; fields
+# time, level, message plus event fields) when stderr is not a terminal.
+# Vector's docker_logs source delivers each line as `.message`; the
+# transform parses it back into an event, and adds `service` (the compose
+# service name) as a low-cardinality stream field.
+#
+# request ids, actor ids and outbox ids are ordinary fields and must never be
+# stream fields.
+
+sources:
+  containers:
+    type: docker_logs
+    include_labels: ["approval.logs=true"]
+
+transforms:
+  parse:
+    type: remap
+    inputs: [containers]
+    source: |
+      service = .label."com.docker.compose.service" ?? "unknown"
+      parsed, err = parse_json(string!(.message))
+      if err != null || !is_object(parsed) {
+        # Not a JSON log line (blank lines, panic traces). Drop it;
+        # `docker compose logs` still shows it.
+        abort
+      }
+      . = object!(parsed)
+      .service = service
+
+sinks:
+  victoria_logs:
+    type: http
+    inputs: [parse]
+    uri: "http://victoria-logs:9428/insert/jsonline?_stream_fields=service,level&_msg_field=message&_time_field=time"
+    method: post
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    compression: gzip
+    request:
+      headers:
+        AccountID: "0"
+        ProjectID: "0"
