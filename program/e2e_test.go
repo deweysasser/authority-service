@@ -150,3 +150,11 @@ func TestEndToEnd(t *testing.T) {
 		assert.NotContains(t, must(t, "channels", "--server", base, "--token", atok), id)
 	})
 }
+
+// TestRequireTLS: --require-tls refuses to start on a non-https public URL
+// (and releases its listener).
+func TestRequireTLS(t *testing.T) {
+	sc := &ServerCmd{Data: t.TempDir(), Listen: "127.0.0.1:0", PublicURL: "http://approval.example", RequireTLS: true}
+	err := sc.Run(context.Background())
+	require.ErrorContains(t, err, "--require-tls")
+}

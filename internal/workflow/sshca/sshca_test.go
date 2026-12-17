@@ -397,6 +397,19 @@ func TestKRLReconcile(t *testing.T) {
 	assert.Empty(t, removed)
 }
 
+// TestUserPatternIsAnchored: user_pattern must match the whole name, even
+// with alternation.
+func TestUserPatternIsAnchored(t *testing.T) {
+	f := newFixture(t, "user_pattern: \"ab|cd\"\n")
+	pk, _ := userKey(t)
+	for name, ok := range map[string]bool{"ab": true, "cd": true, "abx": false, "xcd": false, "abcd": false} {
+		tk := task(t, "g-"+name, pk, map[string]any{"account": "app"})
+		tk.Requester.Name = name
+		_, err := f.ca.Grant(context.Background(), tk)
+		assert.Equal(t, ok, err == nil, "%s: %v", name, err)
+	}
+}
+
 // TestUserPatternAndReserved: with user_pattern set, {user} is only a name
 // matching it; reserved adds names it may never be.
 func TestUserPatternAndReserved(t *testing.T) {

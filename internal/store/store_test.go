@@ -378,3 +378,13 @@ func TestAuditFailureRollsBackVote(t *testing.T) {
 	assert.Nil(t, r.Seats[0].Vote, "the vote must not survive without its audit entry")
 	assert.Equal(t, ReqPending, r.State)
 }
+
+// TestIndexes: migration 0006's indexes exist.
+func TestIndexes(t *testing.T) {
+	f := setup(t)
+	for _, name := range []string{"votes_actor", "audit_target"} {
+		var n int
+		require.NoError(t, f.s.r.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, name).Scan(&n))
+		assert.Equal(t, 1, n, name)
+	}
+}
