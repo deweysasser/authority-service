@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"time"
 
 	"github.com/deweysasser/approval-service/internal/auth"
 )
@@ -37,10 +38,17 @@ type Client struct {
 
 // Principal is an authenticated caller.
 type Principal struct {
-	Kind auth.Kind
-	ID   string // actor id, or client id for clients
-	Name string
+	Kind  auth.Kind
+	ID    string // actor id, client id or executor id
+	Name  string
+	State string // actors and executors: pending | active
+	// AuthTime is when a human last proved their identity: the OIDC sign-in
+	// behind a session or token, or when an admin issued the token.
+	AuthTime *time.Time
 }
+
+// Active reports whether the principal may do more than GET /me.
+func (p Principal) Active() bool { return p.State == "" || p.State == StateActive }
 
 // By returns the audit identity of p.
 func (p Principal) By() By { return By{Kind: string(p.Kind), ID: p.ID} }
@@ -192,9 +200,15 @@ func (s *Store) IssueToken(ctx context.Context, by By, actorName string) (string
 }
 
 func (s *Store) insertToken(ctx context.Context, tx *sql.Tx, kind auth.Kind, principal, tok string) error {
+	return s.insertTokenAt(ctx, tx, kind, principal, tok, s.now(), nil)
+}
+
+// insertTokenAt stores a token with the auth_time it carries and an
+// optional expiry.
+func (s *Store) insertTokenAt(ctx context.Context, tx *sql.Tx, kind auth.Kind, principal, tok string, authTime time.Time, expires *time.Time) error {
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO tokens (id, principal_kind, principal_id, sha256, created_at) VALUES (?,?,?,?,?)`,
-		newID(), string(kind), principal, auth.HashToken(tok), toMS(s.now()))
+		`INSERT INTO tokens (id, principal_kind, principal_id, sha256, created_at, auth_time, expires_at) VALUES (?,?,?,?,?,?,?)`,
+		newID(), string(kind), principal, auth.HashToken(tok), toMS(s.now()), toMS(authTime), nullMS(expires))
 	return err
 }
 
@@ -207,13 +221,14 @@ func (s *Store) Authenticate(ctx context.Context, token string) (Principal, erro
 	}
 	var p Principal
 	var pid string
+	var authTime sql.NullInt64
 	err = s.r.QueryRowContext(ctx,
-		`SELECT principal_id FROM tokens WHERE sha256 = ? AND principal_kind = ? AND revoked_at IS NULL
-		   AND (expires_at IS NULL OR expires_at > ?)`, hash, string(kind), toMS(s.now())).Scan(&pid)
+		`SELECT principal_id, auth_time FROM tokens WHERE sha256 = ? AND principal_kind = ? AND revoked_at IS NULL
+		   AND (expires_at IS NULL OR expires_at > ?)`, hash, string(kind), toMS(s.now())).Scan(&pid, &authTime)
 	if err != nil {
 		return Principal{}, ErrNotFound
 	}
-	p.Kind, p.ID = kind, pid
+	p.Kind, p.ID, p.AuthTime = kind, pid, ptrMS(authTime)
 	switch kind {
 	case auth.KindClient:
 		var revoked sql.NullInt64
@@ -223,10 +238,19 @@ func (s *Store) Authenticate(ctx context.Context, token string) (Principal, erro
 		}
 	case auth.KindHuman, auth.KindAgent:
 		a, err := s.ActorByID(ctx, pid)
-		if err != nil || a.State != StateActive {
+		if err != nil || (a.State != StateActive && a.State != StatePending) {
 			return Principal{}, ErrNotFound
 		}
-		p.Name = a.Name
+		p.Name, p.State = a.Name, a.State
+	case auth.KindExecutor:
+		if s.executorAuth == nil {
+			return Principal{}, ErrNotFound
+		}
+		name, state, err := s.executorAuth(ctx, pid)
+		if err != nil || (state != StateActive && state != StatePending) {
+			return Principal{}, ErrNotFound
+		}
+		p.Name, p.State = name, state
 	default:
 		return Principal{}, ErrNotFound
 	}

@@ -57,19 +57,31 @@ func setup(t *testing.T) *fixture {
 	return f
 }
 
+func accessSchema() scope.Schema {
+	return scope.Schema{Fields: []scope.Field{
+		{Name: "hosts", Type: scope.TypeSet, Items: []scope.Item{{Key: "db-1"}, {Key: "db-2"}, {Key: "db-3"}},
+			Requested: raw([]string{"db-1", "db-2", "db-3"})},
+		{Name: "role", Type: scope.TypeLevel, Values: []string{"read", "read-write", "admin"}, Requested: raw("admin")},
+	}}
+}
+
 func accessRequest(to ...string) NewRequest {
 	return NewRequest{
 		To:            to,
 		Title:         "Elevated access to prod databases",
 		Justification: "OPS-4411",
 		Question:      "Grant temporary access?",
-		Scope: scope.Schema{Fields: []scope.Field{
-			{Name: "hosts", Type: scope.TypeSet, Items: []scope.Item{{Key: "db-1"}, {Key: "db-2"}, {Key: "db-3"}},
-				Requested: raw([]string{"db-1", "db-2", "db-3"})},
-			{Name: "role", Type: scope.TypeLevel, Values: []string{"read", "read-write", "admin"}, Requested: raw("admin")},
-		}},
-		Duration: &scope.DurationPolicy{Requested: scope.Duration(4 * time.Hour), Required: true},
+		Scope:         SchemaScope(accessSchema()),
+		Duration:      &scope.DurationPolicy{Requested: scope.Duration(4 * time.Hour), Required: true},
 	}
+}
+
+// withSchema edits a one-off request's schema.
+func withSchema(n *NewRequest, f func(*scope.Schema)) {
+	var s scope.Schema
+	_ = json.Unmarshal(n.Scope, &s)
+	f(&s)
+	n.Scope = SchemaScope(s)
 }
 
 func hours(n int) *time.Duration { d := time.Duration(n) * time.Hour; return &d }
@@ -112,7 +124,7 @@ func TestRejectsWidenedScopeAndLongDuration(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
 	nr := accessRequest("alice")
-	nr.Scope.Fields[1].Requested = raw("read")
+	withSchema(&nr, func(s *scope.Schema) { s.Fields[1].Requested = raw("read") })
 	r, _, err := f.s.CreateRequest(ctx, f.client.ID, nr, "")
 	require.NoError(t, err)
 
@@ -151,7 +163,7 @@ func TestValidation(t *testing.T) {
 		"bad priority":       func(n *NewRequest) { n.Priority = "urgent" },
 		"past expiry":        func(n *NewRequest) { t := f.clk.Now(); n.ExpiresAt = &t },
 		"context not object": func(n *NewRequest) { n.Context = raw([]int{1}) },
-		"bad scope":          func(n *NewRequest) { n.Scope.Fields[0].Type = "map" },
+		"bad scope":          func(n *NewRequest) { withSchema(n, func(s *scope.Schema) { s.Fields[0].Type = "map" }) },
 		"min human > quorum": func(n *NewRequest) { n.MinHumanApprovals = 2 },
 	}
 	for name, mutate := range cases {

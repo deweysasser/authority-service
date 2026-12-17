@@ -2,14 +2,11 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/deweysasser/approval-service/internal/scope"
@@ -52,23 +49,6 @@ func (n *Names) UnmarshalJSON(b []byte) error {
 	}
 	*n = many
 	return nil
-}
-
-// NewRequest is the body of POST /requests (spec §6.1).
-type NewRequest struct {
-	To                Names                 `json:"to"`
-	Quorum            int                   `json:"quorum,omitempty"`
-	Veto              *bool                 `json:"veto,omitempty"`
-	MinHumanApprovals int                   `json:"min_human_approvals,omitempty"`
-	Title             string                `json:"title"`
-	Justification     string                `json:"justification"`
-	Question          string                `json:"question"`
-	Scope             scope.Schema          `json:"scope"`
-	Duration          *scope.DurationPolicy `json:"duration,omitempty"`
-	Priority          string                `json:"priority,omitempty"`
-	ExpiresAt         *time.Time            `json:"expires_at,omitempty"`
-	Revisable         *bool                 `json:"revisable,omitempty"`
-	Context           json.RawMessage       `json:"context,omitempty"`
 }
 
 // Ref names an actor or client in a document.
@@ -125,6 +105,10 @@ type Request struct {
 	State             string                `json:"state"`
 	Revision          int                   `json:"revision"`
 	Client            Ref                   `json:"client"`
+	Standing          *Ref                  `json:"standing,omitempty"` // Name is the key
+	RequestedBy       *Ref                  `json:"requested_by"`
+	FreshAuth         *scope.Duration       `json:"fresh_auth,omitempty"`
+	Renews            string                `json:"renews,omitempty"`
 	Title             string                `json:"title"`
 	Justification     string                `json:"justification"`
 	Question          string                `json:"question"`
@@ -146,7 +130,13 @@ type Request struct {
 	ClosedAt          *time.Time            `json:"closed_at,omitempty"`
 	ActedOn           *int                  `json:"acted_on,omitempty"`
 	CloseNote         string                `json:"close_note,omitempty"`
+
+	callback string
 }
+
+// Callback returns the asker's callback URL, if any. It is not part of the
+// document: only the asker set it and only the dispatcher uses it.
+func (r *Request) Callback() string { return r.callback }
 
 // Terminal reports whether no further change is possible, except a closed
 // time-limited approval lapsing.
@@ -162,187 +152,27 @@ func (r *Request) Terminal() bool {
 
 // CanSee reports whether actor (a human or agent id) is in any seat's chain.
 func (r *Request) CanSee(actorID string) bool {
+	if r.RequestedBy != nil && r.RequestedBy.ID == actorID {
+		return true
+	}
 	for _, st := range r.Seats {
-		if st.Assignee.ID == actorID || slices.Contains(st.chainIDs, actorID) {
+		if st.Assignee.ID == actorID || slices.Contains(st.chainIDs, actorID) ||
+			(st.Vote != nil && st.Vote.By.ID == actorID) {
 			return true
 		}
 	}
 	return false
 }
 
-func (nr *NewRequest) validate(now time.Time) error {
-	if n := len(nr.To); n == 0 || n > MaxSeats {
-		return invalid(`"to" needs 1 to %d humans`, MaxSeats)
-	}
-	seen := map[string]bool{}
-	for _, n := range nr.To {
-		if seen[n] {
-			return invalid("%q appears twice in \"to\"", n)
-		}
-		seen[n] = true
-	}
-	if nr.Quorum == 0 {
-		if len(nr.To) > 1 {
-			return invalid(`"quorum" is required when "to" has more than one human`)
-		}
-		nr.Quorum = 1
-	}
-	if nr.Quorum < 1 || nr.Quorum > len(nr.To) {
-		return invalid(`"quorum" must be between 1 and %d`, len(nr.To))
-	}
-	if nr.MinHumanApprovals < 0 || nr.MinHumanApprovals > nr.Quorum {
-		return invalid(`"min_human_approvals" must be between 0 and quorum`)
-	}
-	if t := strings.TrimSpace(nr.Title); t == "" || len(t) > MaxTitleLen {
-		return invalid(`"title" must be 1 to %d characters`, MaxTitleLen)
-	}
-	if len(nr.Justification) > MaxJustificationLen {
-		return invalid(`"justification" is limited to %d characters`, MaxJustificationLen)
-	}
-	if len(nr.Question) > MaxQuestionLen {
-		return invalid(`"question" is limited to %d characters`, MaxQuestionLen)
-	}
-	if err := nr.Scope.Validate(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	if err := nr.Duration.Validate(); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalid, err)
-	}
-	switch nr.Priority {
-	case "":
-		nr.Priority = "normal"
-	case "low", "normal", "high":
-	default:
-		return invalid(`"priority" must be low, normal or high`)
-	}
-	if nr.ExpiresAt != nil && !nr.ExpiresAt.After(now) {
-		return invalid(`"expires_at" must be in the future`)
-	}
-	if len(nr.Context) > 0 {
-		if len(nr.Context) > MaxContextBytes {
-			return invalid(`"context" is limited to %d bytes`, MaxContextBytes)
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(nr.Context, &obj); err != nil {
-			return invalid(`"context" must be a JSON object`)
+// MaySeat reports whether actorID holds or controls a seat (assignee, or a
+// human in its chain): the seat holders of spec §5.4.
+func (r *Request) MaySeat(actorID string) bool {
+	for _, st := range r.Seats {
+		if st.Assignee.ID == actorID || slices.Contains(st.chainIDs, actorID) {
+			return true
 		}
 	}
-	return nil
-}
-
-const codeAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
-
-// newCode returns a short human-checkable code such as K7Q-2MX (spec D17).
-func newCode() string {
-	b := make([]byte, 7)
-	for i := range b {
-		if i == 3 {
-			b[i] = '-'
-			continue
-		}
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(codeAlphabet))))
-		if err != nil {
-			panic(err)
-		}
-		b[i] = codeAlphabet[n.Int64()]
-	}
-	return string(b)
-}
-
-// CreateRequest creates a request from client. With a non-empty idemKey, a
-// repeat returns the original request and replayed = true.
-func (s *Store) CreateRequest(ctx context.Context, clientID string, nr NewRequest, idemKey string) (Request, bool, error) {
-	now := s.now()
-	if idemKey != "" {
-		var id string
-		err := s.r.QueryRowContext(ctx, `SELECT id FROM requests WHERE client_id = ? AND idempotency_key = ?`,
-			clientID, idemKey).Scan(&id)
-		if err == nil {
-			r, err := s.Request(ctx, id)
-			return r, true, err
-		}
-	}
-	if err := nr.validate(now); err != nil {
-		return Request{}, false, err
-	}
-	veto, revisable := true, true
-	if nr.Veto != nil {
-		veto = *nr.Veto
-	}
-	if nr.Revisable != nil {
-		revisable = *nr.Revisable
-	}
-	scopeJSON, _ := json.Marshal(nr.Scope)
-	var durJSON sql.NullString
-	if nr.Duration != nil {
-		b, _ := json.Marshal(nr.Duration)
-		durJSON = sql.NullString{String: string(b), Valid: true}
-	}
-	var ctxJSON sql.NullString
-	if len(nr.Context) > 0 {
-		ctxJSON = sql.NullString{String: string(nr.Context), Valid: true}
-	}
-	id := newID()
-	err := s.write(ctx, func(tx *sql.Tx) error {
-		var owner string
-		if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM clients WHERE id = ? AND revoked_at IS NULL`, clientID).
-			Scan(&owner); err != nil {
-			return ErrNotFound
-		}
-		// Every target must be an active human who owns or accepted the client.
-		humans := make([]string, len(nr.To))
-		for i, name := range nr.To {
-			var hid string
-			err := tx.QueryRowContext(ctx, `
-				SELECT a.id FROM actors a
-				WHERE a.name = ? AND a.kind = 'human' AND a.state = 'active'
-				  AND (a.id = ? OR EXISTS (SELECT 1 FROM client_acceptance ca WHERE ca.human_id = a.id AND ca.client_id = ?))`,
-				name, owner, clientID).Scan(&hid)
-			if err != nil {
-				return fmt.Errorf("%w: cannot ask %q", ErrNotAccepted, name)
-			}
-			humans[i] = hid
-		}
-		var idem sql.NullString
-		if idemKey != "" {
-			idem = sql.NullString{String: idemKey, Valid: true}
-		}
-		var err error
-		for range 5 {
-			_, err = tx.ExecContext(ctx, `
-				INSERT INTO requests (id, client_id, code, title, justification, question, scope, duration,
-				  quorum, veto, min_human_approvals, priority, context, idempotency_key, revisable, state,
-				  created_at, expires_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				id, clientID, newCode(), strings.TrimSpace(nr.Title), nr.Justification, nr.Question, string(scopeJSON), durJSON,
-				nr.Quorum, veto, nr.MinHumanApprovals, nr.Priority, ctxJSON, idem, revisable, ReqPending,
-				toMS(now), nullMS(nr.ExpiresAt))
-			if !isUnique(err) || !strings.Contains(err.Error(), "code") {
-				break
-			}
-		}
-		if isUnique(err) {
-			return fmt.Errorf("%w: duplicate idempotency key", ErrConflict)
-		}
-		if err != nil {
-			return err
-		}
-		for i, hid := range humans {
-			chain, _ := json.Marshal([]string{hid})
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO seats (request_id, seat_no, owner_id, assignee_id, chain) VALUES (?,?,?,?,?)`,
-				id, i+1, hid, hid, string(chain)); err != nil {
-				return err
-			}
-		}
-		return s.audit(ctx, tx, By{Kind: "client", ID: clientID}, "request.create", "request", id,
-			map[string]any{"seats": len(humans), "quorum": nr.Quorum, "veto": veto})
-	})
-	if err != nil {
-		return Request{}, false, err
-	}
-	r, err := s.Request(ctx, id)
-	return r, false, err
+	return false
 }
 
 // Request loads the full request document.
@@ -356,15 +186,21 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 	var durJSON, ctxJSON, closeNote sql.NullString
 	var created int64
 	var expires, resolved, closed sql.NullInt64
-	var actedOn sql.NullInt64
+	var actedOn, freshAuth sql.NullInt64
+	var standingID, standingKey, reqBy, reqByName, reqByKind, callback, renews sql.NullString
 	err := q.QueryRowContext(ctx, `
 		SELECT r.id, r.code, r.state, r.revision, r.client_id, c.name, r.title, r.justification, r.question,
 		       r.scope, r.duration, r.quorum, r.veto, r.min_human_approvals, r.priority, r.revisable, r.context,
-		       r.created_at, r.expires_at, r.resolved_at, r.closed_at, r.acted_on_revision, r.close_note
-		FROM requests r JOIN clients c ON c.id = r.client_id WHERE r.id = ?`, id).Scan(
+		       r.created_at, r.expires_at, r.resolved_at, r.closed_at, r.acted_on_revision, r.close_note,
+		       r.standing_id, sr.key, r.requested_by, a.name, a.kind, r.fresh_auth_ms, r.callback, r.renews
+		FROM requests r JOIN clients c ON c.id = r.client_id
+		LEFT JOIN standing_requests sr ON sr.id = r.standing_id
+		LEFT JOIN actors a ON a.id = r.requested_by
+		WHERE r.id = ?`, id).Scan(
 		&r.ID, &r.Code, &r.State, &r.Revision, &r.Client.ID, &r.Client.Name, &r.Title, &r.Justification, &r.Question,
 		&scopeJSON, &durJSON, &r.Quorum, &r.Veto, &r.MinHumanApprovals, &r.Priority, &r.Revisable, &ctxJSON,
-		&created, &expires, &resolved, &closed, &actedOn, &closeNote)
+		&created, &expires, &resolved, &closed, &actedOn, &closeNote,
+		&standingID, &standingKey, &reqBy, &reqByName, &reqByKind, &freshAuth, &callback, &renews)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Request{}, ErrNotFound
 	}
@@ -391,6 +227,17 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 		r.ActedOn = &v
 	}
 	r.CloseNote = closeNote.String
+	if standingID.Valid {
+		r.Standing = &Ref{ID: standingID.String, Name: standingKey.String, Kind: "standing"}
+	}
+	if reqBy.Valid {
+		r.RequestedBy = &Ref{ID: reqBy.String, Name: reqByName.String, Kind: reqByKind.String}
+	}
+	if freshAuth.Valid {
+		d := scope.Duration(time.Duration(freshAuth.Int64) * time.Millisecond)
+		r.FreshAuth = &d
+	}
+	r.callback, r.Renews = callback.String, renews.String
 	if err := loadSeats(ctx, q, &r); err != nil {
 		return Request{}, err
 	}
@@ -620,7 +467,10 @@ func (s *Store) Withdraw(ctx context.Context, clientID, id, note string) (Reques
 			ReqWithdrawn, toMS(s.now()), note, id); err != nil {
 			return err
 		}
-		return s.audit(ctx, tx, By{Kind: "client", ID: clientID}, "request.withdraw", "request", id, nil)
+		if err := s.audit(ctx, tx, By{Kind: "client", ID: clientID}, "request.withdraw", "request", id, nil); err != nil {
+			return err
+		}
+		return s.emit(ctx, tx, Event{Kind: EvWithdrawn, RequestID: id, Note: note})
 	})
 	if err != nil {
 		return Request{}, err
@@ -671,7 +521,14 @@ func (s *Store) closeTx(ctx context.Context, tx *sql.Tx, by By, id string, acted
 	if actedOn != nil {
 		detail["acted_on"] = *actedOn
 	}
-	return s.audit(ctx, tx, by, "request.close", "request", id, detail)
+	if err := s.audit(ctx, tx, by, "request.close", "request", id, detail); err != nil {
+		return err
+	}
+	ev := Event{Kind: EvClosed, RequestID: id, Revision: rev, Note: note}
+	if actedOn != nil {
+		ev.Revision = *actedOn
+	}
+	return s.emit(ctx, tx, ev)
 }
 
 func clientRequestState(ctx context.Context, tx *sql.Tx, clientID, id string) (string, error) {

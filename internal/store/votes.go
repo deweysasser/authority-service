@@ -25,6 +25,29 @@ type VoteInput struct {
 	// ExpectedRev is the seat's current vote_rev (0 if it hasn't voted). A
 	// mismatch means someone else changed the seat's vote: ErrVoteConflict.
 	ExpectedRev int
+	// AuthTime is when the voter last signed in (humans). With MaxAuthAge or
+	// the request's fresh_auth set, an older (or missing) sign-in gets
+	// ErrStepUp (spec §5.1).
+	AuthTime   *time.Time
+	MaxAuthAge time.Duration
+	// Evidence is the IdP-signed ID token of the step-up sign-in, for
+	// verified approvals (spec §9.6).
+	Evidence string
+}
+
+// ErrStepUp means the voter must sign in again before voting.
+var ErrStepUp = errors.New("step-up required")
+
+// StepUpAge returns how recent a sign-in must be to vote on r, given the
+// server-wide maximum (0 = none). Zero means no limit.
+func StepUpAge(r *Request, maxAge time.Duration) time.Duration {
+	age := maxAge
+	if r.FreshAuth != nil {
+		if fa := time.Duration(*r.FreshAuth); age == 0 || fa < age {
+			age = fa
+		}
+	}
+	return age
 }
 
 // Vote records a seat's vote and recomputes the result, in one transaction.
@@ -65,6 +88,11 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		if cur != nil && actor == "agent" && cur.By.ID != in.ActorID {
 			return fmt.Errorf("%w: an agent may change only its own vote", ErrForbidden)
 		}
+		if actor == "human" {
+			if age := StepUpAge(&req, in.MaxAuthAge); age > 0 && (in.AuthTime == nil || now.Sub(*in.AuthTime) > age) {
+				return fmt.Errorf("%w: sign in again (within %s) to vote on this request", ErrStepUp, age)
+			}
+		}
 
 		var granted scope.Values
 		var until *time.Time
@@ -100,10 +128,11 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		}
 		chain, _ := json.Marshal(seat.chainIDs)
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO votes (request_id, seat_no, vote_rev, approve, scope, valid_until, note, actor_id, chain, at)
-			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			INSERT INTO votes (request_id, seat_no, vote_rev, approve, scope, valid_until, note, actor_id, chain, at,
+			  auth_time, evidence)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 			req.ID, seat.Seat, curRev+1, in.Approve, scopeJSON, nullMS(until), in.Note, in.ActorID, string(chain),
-			toMS(now)); err != nil {
+			toMS(now), nullMS(in.AuthTime), sql.NullString{String: in.Evidence, Valid: in.Evidence != ""}); err != nil {
 			return err
 		}
 		choice := "reject"
@@ -120,7 +149,17 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		if cur != nil {
 			detail["previous"] = cur.Choice
 		}
+		if in.AuthTime != nil {
+			detail["auth_time"] = in.AuthTime.Format(time.RFC3339)
+		}
 		if err := s.audit(ctx, tx, By{Kind: actor, ID: in.ActorID}, "request.vote", "request", req.ID, detail); err != nil {
+			return err
+		}
+		ev := Event{Kind: EvVote, RequestID: req.ID, Seat: seat.Seat, Actor: in.ActorID, Status: choice}
+		if cur != nil {
+			ev.PrevActor, ev.PrevStatus = cur.By.ID, cur.Choice
+		}
+		if err := s.emit(ctx, tx, ev); err != nil {
 			return err
 		}
 		return s.recompute(ctx, tx, req.ID, now)
@@ -229,6 +268,14 @@ func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.T
 	if err := s.audit(ctx, tx, System, "request.result", "request", id, detail); err != nil {
 		return err
 	}
+	prev := ""
+	if req.Result != nil {
+		prev = req.Result.Status
+	}
+	if err := s.emit(ctx, tx, Event{Kind: EvResult, RequestID: id, Status: string(out.Status), PrevStatus: prev,
+		Revision: rev}); err != nil {
+		return err
+	}
 	// revisable: false closes the request together with its first result.
 	if !req.Revisable && req.State == ReqPending && out.Status != result.Lapsed {
 		return s.closeTx(ctx, tx, System, id, nil, "")
@@ -275,6 +322,9 @@ func (s *Store) RunTimers(ctx context.Context) ([]string, error) {
 				return err
 			}
 			if err := s.audit(ctx, tx, System, "request.expire", "request", id, nil); err != nil {
+				return err
+			}
+			if err := s.emit(ctx, tx, Event{Kind: EvExpired, RequestID: id}); err != nil {
 				return err
 			}
 		}

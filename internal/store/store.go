@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,6 +63,14 @@ type Config struct {
 type Store struct {
 	w, r *sql.DB
 	now  func() time.Time
+
+	workflowCheck WorkflowCheck
+	executorAuth  func(ctx context.Context, id string) (name, state string, err error)
+	hooks         []TxHook
+	listeners     []func([]Event)
+
+	evMu   sync.Mutex
+	events map[*sql.Tx][]Event
 }
 
 const dbFileMode = 0o600
@@ -90,7 +99,7 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	w.SetMaxOpenConns(1)
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
-	s := &Store{w: w, now: cfg.Now}
+	s := &Store{w: w, now: cfg.Now, events: map[*sql.Tx][]Event{}}
 	if err := s.migrate(ctx); err != nil {
 		_ = w.Close()
 		return nil, err
@@ -117,12 +126,22 @@ func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
-	if err := fn(tx); err != nil {
+	err = fn(tx)
+	s.evMu.Lock()
+	evs := s.events[tx]
+	delete(s.events, tx)
+	s.evMu.Unlock()
+	if err != nil {
 		_ = tx.Rollback()
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit: %w", err)
+	}
+	if len(evs) > 0 {
+		for _, l := range s.listeners {
+			l(evs)
+		}
 	}
 	return nil
 }
