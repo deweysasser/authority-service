@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -27,6 +28,31 @@ type OIDC struct {
 	provider *oidc.Provider
 	verifier *oidc.IDTokenVerifier
 	oauth    oauth2.Config
+
+	healthMu  sync.Mutex
+	checkedAt time.Time
+	healthErr error
+}
+
+// discoveryCheckEvery bounds how often Healthy fetches discovery.
+const discoveryCheckEvery = 5 * time.Minute
+
+// Healthy reports whether the issuer's discovery document is reachable
+// (for /readyz). It fetches at most every few minutes and caches the answer.
+func (o *OIDC) Healthy(ctx context.Context) error {
+	o.healthMu.Lock()
+	defer o.healthMu.Unlock()
+	if !o.checkedAt.IsZero() && time.Since(o.checkedAt) < discoveryCheckEvery {
+		return o.healthErr
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := oidc.NewProvider(ctx, o.cfg.Issuer)
+	o.checkedAt, o.healthErr = time.Now(), err
+	if err != nil {
+		o.healthErr = fmt.Errorf("oidc discovery: %w", err)
+	}
+	return o.healthErr
 }
 
 // Identity is a validated sign-in.

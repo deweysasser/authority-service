@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,14 +53,18 @@ func openStore(ctx context.Context, dataDir string) (*store.Store, error) {
 
 // ServerCmd runs the server.
 type ServerCmd struct {
-	Data            string        `default:"./data" env:"APPROVAL_DATA" help:"Data directory (holds the SQLite database)"`
-	Listen          string        `default:"127.0.0.1:8080" env:"APPROVAL_LISTEN" help:"Address to listen on"`
-	MetricsListen   string        `env:"APPROVAL_METRICS_LISTEN" help:"Separate address for /metrics (e.g. 127.0.0.1:9090); empty disables"`
-	PublicURL       string        `env:"APPROVAL_PUBLIC_URL" help:"Base URL used in request links (default http://<listen>)"`
-	VoteMaxAuthAge  time.Duration `default:"12h" env:"APPROVAL_VOTE_MAX_AUTH_AGE" help:"Oldest sign-in a human may vote under (0 disables)"`
-	PendingActorTTL time.Duration `default:"336h" help:"Prune actors left pending this long"`
-	AutoCloseAfter  time.Duration `default:"720h" help:"Close resolved requests this long after their last revision"`
-	TrustProxy      bool          `env:"APPROVAL_TRUST_PROXY" help:"Behind exactly one reverse proxy: use the address it appends to X-Forwarded-For"`
+	Data              string        `default:"./data" env:"APPROVAL_DATA" help:"Data directory (holds the SQLite database)"`
+	Listen            string        `default:"127.0.0.1:8080" env:"APPROVAL_LISTEN" help:"Address to listen on"`
+	MetricsListen     string        `env:"APPROVAL_METRICS_LISTEN" help:"Separate address for /metrics (e.g. 127.0.0.1:9090); empty disables"`
+	PublicURL         string        `env:"APPROVAL_PUBLIC_URL" help:"Base URL used in request links (default http://<listen>)"`
+	VoteMaxAuthAge    time.Duration `default:"12h" env:"APPROVAL_VOTE_MAX_AUTH_AGE" help:"Oldest sign-in a human may vote under (0 disables)"`
+	PendingActorTTL   time.Duration `default:"336h" env:"APPROVAL_PENDING_ACTOR_TTL" help:"Prune actors left pending this long"`
+	AutoCloseAfter    time.Duration `default:"720h" env:"APPROVAL_AUTO_CLOSE_AFTER" help:"Close resolved requests this long after their last revision"`
+	ResolvedRetention time.Duration `default:"8760h" env:"APPROVAL_RESOLVED_RETENTION" help:"Delete finished requests' bodies (justification, question, context, notes, evidence) after this long; results and audit stay"`
+	GrantRetryLimit   time.Duration `default:"15m" env:"APPROVAL_GRANT_RETRY_LIMIT" help:"Grant and update tasks give up after this long (the grant fails)"`
+	RevokeAlertAfter  time.Duration `default:"5m" env:"APPROVAL_REVOKE_ALERT_AFTER" help:"A revoke still not done after this long is revoke_failed (alerts); it keeps retrying"`
+	RequireTLS        bool          `env:"APPROVAL_REQUIRE_TLS" help:"Refuse to start unless the public URL is https"`
+	TrustProxy        bool          `env:"APPROVAL_TRUST_PROXY" help:"Behind exactly one reverse proxy: use the address it appends to X-Forwarded-For"`
 
 	OIDCIssuer           string        `name:"oidc-issuer" env:"APPROVAL_OIDC_ISSUER" help:"OpenID Connect issuer URL for web sign-in"`
 	OIDCClientID         string        `name:"oidc-client-id" env:"APPROVAL_OIDC_CLIENT_ID" help:"OIDC client id"`
@@ -68,12 +74,13 @@ type ServerCmd struct {
 	BootstrapAdmin       string        `env:"APPROVAL_BOOTSTRAP_ADMIN" help:"Verified email or subject that becomes admin at first sign-in while no admin exists"`
 	SessionTTL           time.Duration `default:"12h" env:"APPROVAL_SESSION_TTL" help:"Browser session lifetime"`
 
-	SecretKeyFile   string   `env:"APPROVAL_SECRET_KEY_FILE" help:"32-byte key (raw, hex or base64) sealing callback and webhook secrets and artifacts"`
-	SMTPURL         string   `name:"smtp-url" env:"APPROVAL_SMTP_URL" help:"SMTP server for email: smtps://user:pass@host:465 or smtp://host:587 (STARTTLS)"`
-	SMTPFrom        string   `name:"smtp-from" env:"APPROVAL_SMTP_FROM" help:"From address of notification email"`
-	SignalRPC       string   `name:"signal-rpc" env:"APPROVAL_SIGNAL_RPC" help:"signal-cli JSON-RPC HTTP endpoint (e.g. http://signal-cli:8080/api/v1/rpc)"`
-	SignalAccount   string   `name:"signal-account" env:"APPROVAL_SIGNAL_ACCOUNT" help:"signal-cli account number to send from"`
-	EgressAllowCIDR []string `name:"egress-allow-cidr" env:"APPROVAL_EGRESS_ALLOW_CIDR" help:"Non-public ranges callbacks and webhooks may reach (internal receivers)"`
+	SecretKeyFile         string   `env:"APPROVAL_SECRET_KEY_FILE" help:"32-byte key (raw, hex or base64) sealing callback and webhook secrets and artifacts"`
+	SMTPURL               string   `name:"smtp-url" env:"APPROVAL_SMTP_URL" help:"SMTP server for email: smtps://user:pass@host:465 or smtp://host:587 (STARTTLS)"`
+	SMTPFrom              string   `name:"smtp-from" env:"APPROVAL_SMTP_FROM" help:"From address of notification email"`
+	SignalRPC             string   `name:"signal-rpc" env:"APPROVAL_SIGNAL_RPC" help:"signal-cli JSON-RPC HTTP endpoint (e.g. http://signal-cli:8080/api/v1/rpc)"`
+	SignalAccount         string   `name:"signal-account" env:"APPROVAL_SIGNAL_ACCOUNT" help:"signal-cli account number to send from"`
+	EgressAllowCIDR       []string `name:"egress-allow-cidr" env:"APPROVAL_EGRESS_ALLOW_CIDR" help:"Non-public ranges callbacks and webhooks may reach (internal receivers)"`
+	AllowPrivateCallbacks bool     `env:"APPROVAL_ALLOW_PRIVATE_CALLBACKS" help:"Let callbacks and webhooks reach private ranges (10/8, 172.16/12, 192.168/16, fc00::/7); loopback, link-local and metadata stay blocked"`
 
 	ready func(addr string) // test hook: called with the bound address
 }
@@ -97,6 +104,11 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 	if public == "" {
 		public = "http://" + ln.Addr().String()
 	}
+	if c.RequireTLS && !strings.HasPrefix(public, "https://") {
+		_ = ln.Close()
+		return fmt.Errorf("--require-tls: the public URL %q is not https", public)
+	}
+	st.SetGrantPolicy(store.GrantPolicy{RetryLimit: c.GrantRetryLimit, RevokeAlert: c.RevokeAlertAfter})
 	if c.SecretKeyFile != "" {
 		k, err := seal.Load(c.SecretKeyFile)
 		if err != nil {
@@ -114,10 +126,17 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		}
 		guard.Allow = append(guard.Allow, p)
 	}
+	if c.AllowPrivateCallbacks {
+		for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"} {
+			guard.Allow = append(guard.Allow, netip.MustParsePrefix(cidr))
+		}
+	}
+	var oidcRef atomic.Pointer[auth.OIDC]
 	metrics := obs.New(st)
 	srv := server.New(server.Config{Store: st, PublicURL: public, Logger: log.Logger, Metrics: metrics,
 		MaxAuthAge: c.VoteMaxAuthAge, PendingActorTTL: c.PendingActorTTL, AutoCloseAfter: c.AutoCloseAfter,
-		TrustProxy: c.TrustProxy, Version: Version, Guard: guard})
+		ResolvedRetention: c.ResolvedRetention, TrustProxy: c.TrustProxy, Version: Version, Guard: guard,
+		Ready: func(ctx context.Context) error { return readiness(ctx, st, &oidcRef) }})
 	ncfg := notify.Config{Store: st, PublicURL: public, Guard: guard, Metrics: metrics, Logger: log.Logger,
 		Doc: func(ctx context.Context, id string) (any, error) {
 			r, err := st.Request(ctx, id)
@@ -147,6 +166,7 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		oidcRef.Store(uiCfg.OIDC)
 	} else {
 		log.Warn().Msg("no --oidc-issuer: web sign-in is disabled")
 	}
@@ -163,8 +183,14 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		go func() { errc <- ms.ListenAndServe() }()
 	}
 
-	go srv.RunTimers(ctx)
-	go dispatcher.Run(ctx)
+	// The loops finish their transaction before the store closes.
+	var loops sync.WaitGroup
+	defer loops.Wait() // runs after cancelLoops (defers are LIFO)
+	loopCtx, cancelLoops := context.WithCancel(ctx)
+	defer cancelLoops()
+	loops.Add(2)
+	go func() { defer loops.Done(); srv.RunTimers(loopCtx) }()
+	go func() { defer loops.Done(); dispatcher.Run(loopCtx) }()
 	go func() { errc <- hs.Serve(ln) }()
 	log.Info().Str("listen", ln.Addr().String()).Str("public_url", public).Str("version", Version).Msg("server started")
 	if c.ready != nil {
@@ -184,5 +210,27 @@ func (c *ServerCmd) Run(ctx context.Context) error {
 		}
 	}
 	log.Info().Msg("server stopped")
+	return nil
+}
+
+// stuckOutboxAfter is how long a due notification may wait before /readyz
+// reports the dispatcher stuck.
+const stuckOutboxAfter = 15 * time.Minute
+
+// readiness is /readyz beyond a writable database: OIDC discovery
+// reachable, and the outbox moving (spec §12).
+func readiness(ctx context.Context, st *store.Store, o *atomic.Pointer[auth.OIDC]) error {
+	if p := o.Load(); p != nil {
+		if err := p.Healthy(ctx); err != nil {
+			return err
+		}
+	}
+	age, err := st.OutboxOldestDue(ctx)
+	if err != nil {
+		return err
+	}
+	if age > stuckOutboxAfter {
+		return fmt.Errorf("outbox stuck: oldest due notification waited %s", age.Round(time.Second))
+	}
 	return nil
 }

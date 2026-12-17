@@ -255,3 +255,18 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 	})
 	return n, err
 }
+
+// OutboxOldestDue returns how long the oldest due, undelivered row has
+// waited (0 if none): a stuck dispatcher shows here first.
+func (s *Store) OutboxOldestDue(ctx context.Context) (time.Duration, error) {
+	var oldest sql.NullInt64
+	now := toMS(s.now())
+	if err := s.r.QueryRowContext(ctx, `SELECT min(created_at) FROM outbox
+		WHERE done_at IS NULL AND failed_at IS NULL AND next_at <= ?`, now).Scan(&oldest); err != nil {
+		return 0, err
+	}
+	if !oldest.Valid {
+		return 0, nil
+	}
+	return time.Duration(now-oldest.Int64) * time.Millisecond, nil
+}

@@ -620,3 +620,29 @@ func (s *Store) AutoClose(ctx context.Context, after time.Duration) (int, error)
 	})
 	return n, err
 }
+
+// PurgeResolved deletes the bodies of requests finished more than
+// retention ago (spec §13 --resolved-retention): justification, question,
+// context, vote notes and evidence tokens. Results, scope, votes and audit
+// stay. It returns how many requests it purged.
+func (s *Store) PurgeResolved(ctx context.Context, retention time.Duration) (int, error) {
+	var n int
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		cut := toMS(s.now().Add(-retention))
+		const done = `state NOT IN ('pending', 'approved', 'rejected')
+			AND COALESCE(closed_at, resolved_at, created_at) < ?`
+		if _, err := tx.ExecContext(ctx, `UPDATE votes SET note = '', evidence = NULL
+			WHERE (note != '' OR evidence IS NOT NULL) AND request_id IN (SELECT id FROM requests WHERE `+done+`)`, cut); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE requests SET justification = '', question = '', context = NULL
+			WHERE (justification != '' OR question != '' OR context IS NOT NULL) AND `+done, cut)
+		if err != nil {
+			return err
+		}
+		c, _ := res.RowsAffected()
+		n = int(c)
+		return nil
+	})
+	return n, err
+}

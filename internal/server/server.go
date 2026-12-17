@@ -56,6 +56,9 @@ type Config struct {
 	// AutoCloseAfter closes resolved requests this long after their last
 	// revision (default 30 days).
 	AutoCloseAfter time.Duration
+	// ResolvedRetention deletes finished requests' bodies after this long
+	// (default 1 year; spec §13).
+	ResolvedRetention time.Duration
 	// TrustProxy uses X-Forwarded-For for rate-limit keys.
 	TrustProxy bool // exactly one reverse proxy appends X-Forwarded-For
 	// Guard checks webhook URLs (the dispatcher enforces it at connect).
@@ -85,6 +88,9 @@ func New(cfg Config) *Server {
 	}
 	if cfg.PendingActorTTL <= 0 {
 		cfg.PendingActorTTL = 14 * 24 * time.Hour
+	}
+	if cfg.ResolvedRetention <= 0 {
+		cfg.ResolvedRetention = 365 * 24 * time.Hour
 	}
 	if cfg.AutoCloseAfter <= 0 {
 		cfg.AutoCloseAfter = 30 * 24 * time.Hour
@@ -173,6 +179,9 @@ func (s *Server) logEvents(evs []store.Event) {
 			name = "delegation.changed"
 		case store.EvGrant:
 			name = "grant.state"
+			if e.Status == "revoke_failed" {
+				name = "grant.revoke_failed"
+			}
 		case store.EvRevokeAlarm:
 			name = "grant.revoke_failed"
 		case store.EvActorChange:
@@ -181,7 +190,7 @@ func (s *Server) logEvents(evs []store.Event) {
 			continue
 		}
 		l := s.cfg.Logger.Info()
-		if e.Kind == store.EvRevokeAlarm {
+		if name == "grant.revoke_failed" {
 			l = s.cfg.Logger.Error()
 		}
 		l = l.Str("event", name)
@@ -468,12 +477,19 @@ func (s *Server) RunTimers(ctx context.Context) {
 	defer t.Stop()
 	slow := time.NewTicker(time.Hour)
 	defer slow.Stop()
+	grants := time.NewTicker(30 * time.Second)
+	defer grants.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			s.Tick(ctx)
+		case <-grants.C:
+			// Revoke alarms are due within minutes (spec §9.2).
+			if err := s.st.RunGrantTimers(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				s.cfg.Logger.Error().Err(err).Msg("grant timers")
+			}
 		case <-slow.C:
 			s.SlowTick(ctx)
 		}
@@ -496,6 +512,14 @@ func (s *Server) SlowTick(ctx context.Context) {
 	}
 	if err := s.st.RunGrantTimers(ctx); err != nil {
 		s.cfg.Logger.Error().Err(err).Msg("grant timers")
+	}
+	if err := s.st.PruneOutbox(ctx, 7*24*time.Hour); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("prune outbox")
+	}
+	if n, err := s.st.PurgeResolved(ctx, s.cfg.ResolvedRetention); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("purge resolved")
+	} else if n > 0 {
+		s.cfg.Logger.Info().Int("purged", n).Msg("deleted bodies of old requests")
 	}
 	if err := s.st.PurgeAuth(ctx); err != nil {
 		s.cfg.Logger.Error().Err(err).Msg("purge sessions")

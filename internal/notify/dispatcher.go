@@ -6,6 +6,7 @@ package notify
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
@@ -71,7 +72,18 @@ func New(cfg Config) *Dispatcher {
 			return err
 		}
 		s.Extra["approval_outbox_pending"] = float64(pending)
+		s.Extra["approval_outbox_backlog"] = float64(pending)
 		s.Extra["approval_outbox_failed"] = float64(failed)
+		var oldest sql.NullInt64
+		now := cfg.Now().UnixMilli()
+		if err := q.QueryRowContext(ctx, `SELECT min(created_at) FROM outbox
+			WHERE done_at IS NULL AND failed_at IS NULL AND next_at <= ?`, now).Scan(&oldest); err != nil {
+			return err
+		}
+		s.Extra["approval_outbox_oldest_seconds"] = 0
+		if oldest.Valid {
+			s.Extra["approval_outbox_oldest_seconds"] = float64(now-oldest.Int64) / 1000
+		}
 		return nil
 	})
 	return d

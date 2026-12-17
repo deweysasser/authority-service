@@ -190,6 +190,11 @@ func TestServerRevokeAndLocalLimits(t *testing.T) {
 	assert.Equal(t, workflow.StateFailed, g.State)
 	assert.Contains(t, g.LastError, "over this executor's limit")
 	assert.Empty(t, strings.TrimSpace(e.lines(t)))
+	e.step(t) // fail closed: a cleanup revoke follows; the grant stays failed
+	g, err = e.st.GrantFor(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateFailed, g.State)
+	assert.Contains(t, g.LastError, "over this executor's limit", "Retry still shows why")
 
 	// Within it: granted, then relinquished and revoked through the server.
 	id = e.request(t, 20*time.Minute)

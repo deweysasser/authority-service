@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -112,4 +113,38 @@ func TestListsPaginate(t *testing.T) {
 	for i := range full {
 		assert.Equal(t, full[i].ID, got[i])
 	}
+}
+
+// TestPurgeResolved: bodies of requests finished before the retention go;
+// results and open requests stay.
+func TestPurgeResolved(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	old, _, err := f.s.CreateRequest(ctx, f.client.ID, accessRequest("alice"), "")
+	require.NoError(t, err)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: old.ID, ActorID: f.alice.ID, Note: "NOTE-X"})
+	require.NoError(t, err)
+	_, err = f.s.CloseRequest(ctx, f.client.ID, old.ID, nil, "")
+	require.NoError(t, err)
+	open, _, err := f.s.CreateRequest(ctx, f.client.ID, accessRequest("alice"), "")
+	require.NoError(t, err)
+
+	n, err := f.s.PurgeResolved(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, n, "not old enough")
+	f.clk.Add(25 * time.Hour)
+	n, err = f.s.PurgeResolved(ctx, 24*time.Hour)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+
+	r, err := f.s.Request(ctx, old.ID)
+	require.NoError(t, err)
+	assert.Empty(t, r.Justification)
+	assert.Empty(t, r.Question)
+	require.NotNil(t, r.Result)
+	assert.Equal(t, "rejected", r.Result.Status, "the result stays")
+	assert.Empty(t, r.Seats[0].Vote.Note)
+	r, err = f.s.Request(ctx, open.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "OPS-4411", r.Justification, "open requests keep theirs")
 }

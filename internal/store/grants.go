@@ -174,7 +174,14 @@ func (s *Store) planGrants(ctx context.Context, tx *sql.Tx, ev Event) error {
 			if leased > 0 {
 				return s.queueTask(ctx, tx, gid, workflow.KindUpdate)
 			}
+		case workflow.StateFailed:
+			// A new approval revision tries again.
+			if err := s.setGrantState(ctx, tx, gid, ev.RequestID, workflow.StateProvisioning, state); err != nil {
+				return err
+			}
+			return s.queueTask(ctx, tx, gid, workflow.KindGrant)
 		}
+		// Revoking: finishRevoke re-provisions if the result is approved by then.
 		return nil
 	case string(result.Rejected), string(result.Lapsed):
 		if !exists {
@@ -210,9 +217,40 @@ func (s *Store) startRevoke(ctx context.Context, tx *sql.Tx, gid, requestID, sta
 }
 
 func (s *Store) finishRevoke(ctx context.Context, tx *sql.Tx, gid, requestID, prev string) error {
+	// The cleanup after a failed grant or update (its last grant/update
+	// task failed): nothing stays installed and the grant stays failed, so
+	// Retry is still offered.
+	var lastFailed bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT state = 'failed' FROM grant_tasks
+		WHERE grant_id = ? AND kind != 'revoke' ORDER BY seq DESC LIMIT 1), 0)`, gid).Scan(&lastFailed); err != nil {
+		return err
+	}
+	if prev == workflow.StateFailed || (prev == workflow.StateRevokeFailed && lastFailed) {
+		if _, err := tx.ExecContext(ctx, `UPDATE grants SET installed = NULL, artifact_enc = NULL WHERE id = ?`, gid); err != nil {
+			return err
+		}
+		if prev != workflow.StateFailed {
+			return s.setGrantState(ctx, tx, gid, requestID, workflow.StateFailed, prev)
+		}
+		return nil
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE grants SET installed = NULL, artifact_enc = NULL, last_error = '' WHERE id = ?`,
 		gid); err != nil {
 		return err
+	}
+	// Approved again while the revoke ran: provision afresh rather than
+	// closing an approved request.
+	var rst string
+	var rvu sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT state, result_valid_until FROM requests WHERE id = ?`, requestID).
+		Scan(&rst, &rvu); err != nil {
+		return err
+	}
+	if rst == ReqApproved && (!rvu.Valid || rvu.Int64 > toMS(s.now())) {
+		if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateProvisioning, prev); err != nil {
+			return err
+		}
+		return s.queueTask(ctx, tx, gid, workflow.KindGrant)
 	}
 	if err := s.setGrantState(ctx, tx, gid, requestID, workflow.StateRevoked, prev); err != nil {
 		return err
@@ -501,7 +539,22 @@ func (s *Store) failGrant(ctx context.Context, tx *sql.Tx, l lease, reason strin
 		map[string]any{"instance": l.instance, "grant": l.grantID}); err != nil {
 		return err
 	}
-	return s.setGrantState(ctx, tx, l.grantID, l.requestID, workflow.StateFailed, l.gstate)
+	if err := s.setGrantState(ctx, tx, l.grantID, l.requestID, workflow.StateFailed, l.gstate); err != nil {
+		return err
+	}
+	// Fail closed: whatever a partial grant or an earlier, wider scope
+	// left installed is taken back; the grant stays failed. Nothing to
+	// take back if no executor ever touched it.
+	var touched bool
+	if err := tx.QueryRowContext(ctx, `SELECT installed IS NOT NULL OR EXISTS (SELECT 1 FROM grant_tasks t
+		WHERE t.grant_id = g.id AND (t.attempts > 0 OR t.state = 'leased')) FROM grants g WHERE id = ?`, l.grantID).
+		Scan(&touched); err != nil {
+		return err
+	}
+	if !touched {
+		return nil
+	}
+	return s.queueTask(ctx, tx, l.grantID, workflow.KindRevoke)
 }
 
 // RunGrantTimers marks revokes that have waited too long (never leased, or
@@ -509,9 +562,12 @@ func (s *Store) failGrant(ctx context.Context, tx *sql.Tx, l lease, reason strin
 // executor reports a failure.
 func (s *Store) RunGrantTimers(ctx context.Context) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := s.failStuckTasks(ctx, tx); err != nil {
+			return err
+		}
 		cutoff := toMS(s.now().Add(-s.policy().RevokeAlert))
 		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT g.id, g.request_id FROM grants g JOIN grant_tasks t ON t.grant_id = g.id
-			WHERE g.state = 'revoking' AND t.kind = 'revoke' AND t.state IN ('queued', 'leased') AND t.created_at < ?`, cutoff)
+			WHERE g.state IN ('revoking', 'failed') AND t.kind = 'revoke' AND t.state IN ('queued', 'leased') AND t.created_at < ?`, cutoff)
 		if err != nil {
 			return err
 		}
@@ -530,12 +586,54 @@ func (s *Store) RunGrantTimers(ctx context.Context) error {
 			if err := s.audit(ctx, tx, System, "grant.revoke_fail", "request", p.r, map[string]any{"grant": p.g}); err != nil {
 				return err
 			}
-			if err := s.setGrantState(ctx, tx, p.g, p.r, workflow.StateRevokeFailed, workflow.StateRevoking); err != nil {
+			if err := s.setGrantState(ctx, tx, p.g, p.r, workflow.StateRevokeFailed, ""); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// failStuckTasks gives up grant and update tasks no executor finished
+// within the retry limit (none claimed them, or their executor keeps
+// dying): the grant fails and the requester hears of it.
+func (s *Store) failStuckTasks(ctx context.Context, tx *sql.Tx) error {
+	now := s.now()
+	rows, err := tx.QueryContext(ctx, `SELECT t.id, t.grant_id, g.request_id, t.kind, i.name, g.state, t.attempts, t.created_at
+		FROM grant_tasks t JOIN grants g ON g.id = t.grant_id JOIN workflow_instances i ON i.id = g.instance_id
+		WHERE t.kind IN ('grant', 'update') AND t.state IN ('queued', 'leased') AND t.created_at < ?
+		  AND g.state IN ('provisioning', 'updating')`, toMS(now.Add(-s.policy().RetryLimit)))
+	if err != nil {
+		return err
+	}
+	var ls []lease
+	for rows.Next() {
+		var l lease
+		var created int64
+		if err := rows.Scan(&l.taskID, &l.grantID, &l.requestID, &l.kind, &l.instance, &l.gstate, &l.attempts, &created); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		l.created, l.current = fromMS(created), true
+		ls = append(ls, l)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	const reason = "no executor completed the task within the retry limit"
+	for _, l := range ls {
+		if _, err := tx.ExecContext(ctx, `UPDATE grant_tasks SET state = 'failed', done_at = ?, lease_id = NULL, last_error = ?
+			WHERE id = ?`, toMS(now), reason, l.taskID); err != nil {
+			return err
+		}
+		if err := s.failGrant(ctx, tx, l, reason); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ActiveGrants lists an instance's grants that may be installed, for

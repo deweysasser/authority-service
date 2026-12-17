@@ -445,3 +445,87 @@ func TestEvidenceRequired(t *testing.T) {
 	_, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.bob.ID})
 	require.NoError(t, err)
 }
+
+// TestReapprovalDuringRevokeReprovisions: a result flipping back to
+// approved while the revoke runs provisions again instead of closing an
+// approved request with nothing granted.
+func TestReapprovalDuringRevokeReprovisions(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{"x":1}`)}))
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: false, ExpectedRev: 1})
+	require.NoError(t, err)
+	rev := f.claim(t)
+	require.Equal(t, workflow.KindRevoke, rev.Kind)
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true, ExpectedRev: 2})
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateRevoking, f.grant(t, r.ID).State)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, rev.LeaseID, workflow.Outcome{}))
+
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateProvisioning, g.State)
+	req, err := f.s.Request(ctx, r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ReqApproved, req.State, "not closed")
+	next := f.claim(t)
+	require.NotNil(t, next)
+	assert.Equal(t, workflow.KindGrant, next.Kind)
+}
+
+// TestFailedUpdateFailsClosed: an update that gives up takes back what
+// the wider grant installed; the grant stays failed with its reason.
+func TestFailedUpdateFailsClosed(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{"wide":1}`)}))
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true, ExpectedRev: 1,
+		Scope: scope.Values{"account": raw("app")}})
+	require.NoError(t, err)
+	up := f.claim(t)
+	require.Equal(t, workflow.KindUpdate, up.Kind)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, up.LeaseID, workflow.Failure{Reason: "host gone"}))
+	assert.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State)
+
+	clean := f.claim(t)
+	require.NotNil(t, clean)
+	assert.Equal(t, workflow.KindRevoke, clean.Kind)
+	assert.JSONEq(t, `{"wide":1}`, string(clean.Installed))
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, clean.LeaseID, workflow.Outcome{}))
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateFailed, g.State)
+	assert.Equal(t, "host gone", g.LastError)
+	require.NoError(t, f.s.RetryGrant(ctx, human(f.carl), false, r.ID), "Retry is still offered")
+}
+
+// TestStuckGrantFails: with no executor claiming it, a grant fails after
+// the retry limit instead of provisioning forever; a new approval
+// revision retries it.
+func TestStuckGrantFails(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	f.clk.Add(DefaultGrantRetryLimit - time.Minute)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State, "not yet")
+	f.clk.Add(2 * time.Minute)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateFailed, g.State)
+	assert.Contains(t, g.LastError, "retry limit")
+	assert.Nil(t, f.claim(t), "nothing was ever attempted: no cleanup revoke")
+	f.clk.Add(time.Hour)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	assert.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State, "and no false revoke alarm")
+
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true, ExpectedRev: 1,
+		Scope: scope.Values{"account": raw("app")}})
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State, "a new revision retries")
+}
