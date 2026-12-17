@@ -613,6 +613,8 @@ func (s *Store) planNotifications(ctx context.Context, tx *sql.Tx, ev Event) err
 	}
 	switch ev.Kind {
 	case EvAssigned, EvDelegated, EvEscalated, EvReminder, EvLapsing, EvResult, EvVote, EvWithdrawn, EvExpired, EvClosed:
+	case EvGrant:
+		return s.planGrantNotices(ctx, tx, ev)
 	default:
 		return nil
 	}
@@ -766,4 +768,84 @@ func (s *Store) byActor(ctx context.Context, q querier, id string) By {
 		kind = "human"
 	}
 	return By{Kind: kind, ID: id}
+}
+
+// planGrantNotices tells people about grants (spec §9.7): grant_active to
+// the requester; grant_failed to the requester, approvers and the standing
+// request's owner; revoke_failed, urgently, to the owner and admins.
+func (s *Store) planGrantNotices(ctx context.Context, tx *sql.Tx, ev Event) error {
+	var event string
+	switch ev.Status {
+	case "active":
+		if ev.PrevStatus != "provisioning" {
+			return nil // updates aren't news
+		}
+		event = NGrantActive
+	case "failed":
+		event = NGrantFailed
+	case "revoke_failed":
+		event = NRevokeFailed
+	default:
+		return nil
+	}
+	r, err := loadRequest(ctx, tx, ev.RequestID)
+	if err != nil {
+		return err
+	}
+	var owner string
+	_ = tx.QueryRowContext(ctx, `SELECT s.owner_id FROM requests r JOIN standing_requests s ON s.id = r.standing_id
+		WHERE r.id = ?`, r.ID).Scan(&owner)
+	var errText string
+	_ = tx.QueryRowContext(ctx, `SELECT last_error FROM grants WHERE request_id = ?`, r.ID).Scan(&errText)
+	seen := map[string]bool{}
+	send := func(actor string, urgent bool) error {
+		if actor == "" || seen[actor] {
+			return nil
+		}
+		seen[actor] = true
+		n := noticeFor(&r, event)
+		if event != NGrantActive {
+			n.Note = truncate(errText, 300)
+		}
+		prio := r.Priority
+		if urgent {
+			prio = "high"
+		}
+		return s.notifyActor(ctx, tx, actor, n, prio, urgent)
+	}
+	requester := ""
+	if r.RequestedBy != nil {
+		requester = r.RequestedBy.ID
+	}
+	switch event {
+	case NGrantActive:
+		return send(requester, false)
+	case NGrantFailed:
+		if err := send(requester, false); err != nil {
+			return err
+		}
+		for _, st := range r.Seats {
+			if err := send(voterOf(st), false); err != nil {
+				return err
+			}
+		}
+		return send(owner, false)
+	}
+	if err := send(owner, true); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT actor_id FROM roles WHERE role = ?`, RoleAdmin)
+	if err != nil {
+		return err
+	}
+	admins, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
+	for _, a := range admins {
+		if err := send(a, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }

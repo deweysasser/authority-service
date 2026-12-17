@@ -1,0 +1,382 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/deweysasser/approval-service/internal/scope"
+	"github.com/deweysasser/approval-service/internal/workflow"
+)
+
+const testKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+
+func sshSchema() scope.Schema {
+	return scope.Schema{Fields: []scope.Field{
+		{Name: "hosts", Type: scope.TypeSet, Items: []scope.Item{{Key: "db-1"}, {Key: "db-2"}}, Requested: raw([]string{"db-1", "db-2"})},
+		{Name: "account", Type: scope.TypeLevel, Values: []string{"app", "deploy", "root"}, Requested: raw("deploy")},
+		{Name: PublicKeyField, Type: scope.TypeText, Requested: raw("")},
+	}}
+}
+
+type wfFixture struct {
+	*fixture
+	exec ExecutorInfo
+}
+
+// workflowFixture: instance prod-ssh (group prod), an approved executor in
+// that group, and standing request prod-ssh (1 of alice, bob) that carl may
+// file.
+func workflowFixture(t *testing.T) *wfFixture {
+	t.Helper()
+	f := setup(t)
+	withSealer(t, f)
+	ctx := context.Background()
+	_, err := f.s.PutInstance(ctx, AdminCLI, "prod-ssh", InstanceInput{Type: "ssh-authorized-keys", Group: "prod",
+		Limits: InstanceLimits{MaxDuration: scope.Duration(8 * time.Hour)}})
+	require.NoError(t, err)
+	e, _, err := f.s.RegisterExecutor(ctx, "zone-a", "")
+	require.NoError(t, err)
+	e, err = f.s.SetExecutor(ctx, AdminCLI, e.ID, "approve", []string{"prod"})
+	require.NoError(t, err)
+	_, err = f.s.CreateStanding(ctx, human(f.alice), StandingInput{Client: "broker", Key: "prod-ssh",
+		Panel: []string{"alice", "bob"}, Quorum: 1, Title: "Prod SSH", Scope: sshSchema(), Workflow: "prod-ssh",
+		Duration:   &scope.DurationPolicy{Requested: scope.Duration(4 * time.Hour), Required: true},
+		Requesters: &Requesters{Humans: []string{"*"}}})
+	require.NoError(t, err)
+	return &wfFixture{fixture: f, exec: e}
+}
+
+func (f *wfFixture) file(t *testing.T) Request {
+	t.Helper()
+	r, _, err := f.s.FileCase(context.Background(), human(f.carl), "prod-ssh", NewRequest{Justification: "OPS-1",
+		PublicKey: testKey, Scope: ValuesScope(scope.Values{"hosts": raw([]string{"db-2"})}),
+		Duration: &scope.DurationPolicy{Requested: scope.Duration(time.Hour)}}, "")
+	require.NoError(t, err)
+	return r
+}
+
+func (f *wfFixture) approve(t *testing.T, id string) {
+	t.Helper()
+	_, err := f.s.Vote(context.Background(), VoteInput{RequestID: id, ActorID: f.alice.ID, Approve: true})
+	require.NoError(t, err)
+}
+
+func (f *wfFixture) claim(t *testing.T) *workflow.Task {
+	t.Helper()
+	task, err := f.s.ClaimTask(context.Background(), f.exec.ID, "test", nil)
+	require.NoError(t, err)
+	return task
+}
+
+func (f *wfFixture) grant(t *testing.T, id string) Grant {
+	t.Helper()
+	g, err := f.s.GrantFor(context.Background(), id)
+	require.NoError(t, err)
+	return g
+}
+
+func TestWorkflowStandingValidation(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	base := StandingInput{Client: "broker", Key: "x", Panel: []string{"alice"}, Title: "x", Workflow: "prod-ssh",
+		Scope: sshSchema(), Duration: &scope.DurationPolicy{Requested: scope.Duration(time.Hour), Required: true}}
+
+	in := base
+	in.Workflow = "nope"
+	_, err := f.s.CreateStanding(ctx, human(f.alice), in)
+	assert.ErrorIs(t, err, ErrInvalid)
+
+	in = base
+	in.Scope = accessSchema()
+	_, err = f.s.CreateStanding(ctx, human(f.alice), in)
+	assert.ErrorContains(t, err, "public_key")
+
+	in = base
+	in.Duration = &scope.DurationPolicy{Requested: scope.Duration(9 * time.Hour), Required: true}
+	_, err = f.s.CreateStanding(ctx, human(f.alice), in)
+	assert.ErrorContains(t, err, "limit")
+
+	in = base
+	in.Duration = nil
+	_, err = f.s.CreateStanding(ctx, human(f.alice), in)
+	assert.ErrorContains(t, err, "required duration")
+}
+
+func TestGrantLifecycle(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	assert.Nil(t, f.claim(t), "nothing until approved")
+	_, err := f.s.GrantFor(ctx, r.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	f.approve(t, r.ID)
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateProvisioning, g.State)
+
+	task := f.claim(t)
+	require.NotNil(t, task)
+	assert.Equal(t, workflow.KindGrant, task.Kind)
+	assert.Equal(t, "prod-ssh", task.Instance)
+	assert.Equal(t, "ssh-authorized-keys", task.Type)
+	assert.Equal(t, testKey, task.PublicKey)
+	assert.Equal(t, "carl", task.Requester.Name)
+	assert.JSONEq(t, `["db-2"]`, string(task.Scope["hosts"]))
+	require.NotNil(t, task.ValidUntil)
+	assert.Equal(t, f.clk.Now().Add(time.Hour), *task.ValidUntil)
+	assert.Nil(t, f.claim(t), "one lease at a time")
+
+	// Heartbeats extend; outcomes land.
+	f.clk.Add(time.Minute)
+	_, err = f.s.Heartbeat(ctx, f.exec.ID, task.LeaseID)
+	require.NoError(t, err)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{
+		Installed: json.RawMessage(`{"hosts":["db-2"],"account":"deploy"}`), Artifact: "cert-bytes", Details: "on db-2"}))
+	g = f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateActive, g.State)
+	assert.True(t, g.Artifact)
+	assert.Equal(t, "on db-2", g.Details)
+
+	// Fencing: the lease is gone.
+	assert.ErrorIs(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}), ErrLeaseGone)
+	_, err = f.s.Heartbeat(ctx, f.exec.ID, task.LeaseID)
+	assert.ErrorIs(t, err, ErrLeaseGone)
+
+	// Only the requester reads the artifact.
+	art, err := f.s.Artifact(ctx, human(f.carl), r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "cert-bytes", art)
+	_, err = f.s.Artifact(ctx, human(f.alice), r.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	// Reconcile sees it.
+	active, err := f.s.ActiveGrants(ctx, f.exec.ID, "prod-ssh", "", 100)
+	require.NoError(t, err)
+	require.Len(t, active, 1)
+	assert.Equal(t, g.ID, active[0].GrantID)
+
+	// A narrowing vote change updates the grant.
+	d := 30 * time.Minute
+	_, err = f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true, Duration: &d, ExpectedRev: 1})
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateUpdating, f.grant(t, r.ID).State)
+	task = f.claim(t)
+	require.NotNil(t, task)
+	assert.Equal(t, workflow.KindUpdate, task.Kind)
+	assert.JSONEq(t, `{"hosts":["db-2"],"account":"deploy"}`, string(task.Installed))
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: task.Installed}))
+	assert.Equal(t, workflow.StateActive, f.grant(t, r.ID).State)
+
+	// The requester relinquishes: the result lapses, revoke follows.
+	got, err := f.s.Relinquish(ctx, human(f.carl), r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ReqLapsed, got.State)
+	assert.Equal(t, ReasonRelinquished, got.Result.Reason)
+	assert.Equal(t, workflow.StateRevoking, f.grant(t, r.ID).State)
+	task = f.claim(t)
+	require.NotNil(t, task)
+	assert.Equal(t, workflow.KindRevoke, task.Kind)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
+	g = f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateRevoked, g.State)
+	assert.False(t, g.Artifact, "artifact deleted at revoke")
+	_, err = f.s.Artifact(ctx, human(f.carl), r.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+	active, err = f.s.ActiveGrants(ctx, f.exec.ID, "prod-ssh", "", 100)
+	require.NoError(t, err)
+	assert.Empty(t, active)
+
+	audit, err := f.s.Audit(ctx, "grant.")
+	require.NoError(t, err)
+	var actions []string
+	for _, a := range audit {
+		actions = append(actions, a.Action)
+	}
+	assert.Equal(t, []string{"grant.provision", "grant.update", "grant.revoke"}, actions)
+}
+
+func TestRevokeWaitsForRunningGrant(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NotNil(t, task)
+
+	// End now while the grant is running.
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: true, EndNow: true, ExpectedRev: 1})
+	require.NoError(t, err)
+	assert.Nil(t, f.claim(t), "the revoke waits for the running grant")
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{"x":1}`)}))
+	assert.Equal(t, workflow.StateRevoking, f.grant(t, r.ID).State, "a superseded grant doesn't go active")
+
+	rev := f.claim(t)
+	require.NotNil(t, rev)
+	assert.Equal(t, workflow.KindRevoke, rev.Kind)
+	assert.JSONEq(t, `{"x":1}`, string(rev.Installed), "revoke knows what was installed")
+}
+
+func TestRevokeWithoutAttemptIsImmediate(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: false, ExpectedRev: 1})
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateRevoked, f.grant(t, r.ID).State)
+	assert.Nil(t, f.claim(t))
+}
+
+func TestLeaseExpiryAndExecutorGroups(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	other, _, err := f.s.RegisterExecutor(ctx, "zone-b", "")
+	require.NoError(t, err)
+	_, err = f.s.ClaimTask(ctx, other.ID, "", nil)
+	assert.ErrorIs(t, err, ErrForbidden, "pending executors claim nothing")
+	_, err = f.s.SetExecutor(ctx, AdminCLI, other.ID, "approve", []string{"staging"})
+	require.NoError(t, err)
+
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task, err := f.s.ClaimTask(ctx, other.ID, "", nil)
+	require.NoError(t, err)
+	assert.Nil(t, task, "wrong group")
+	_, err = f.s.ActiveGrants(ctx, other.ID, "prod-ssh", "", 10)
+	assert.ErrorIs(t, err, ErrNotFound)
+
+	task, err = f.s.ClaimTask(ctx, f.exec.ID, "", []string{"other-instance"})
+	require.NoError(t, err)
+	assert.Nil(t, task, "instance filter")
+
+	first := f.claim(t)
+	require.NotNil(t, first)
+	f.clk.Add(LeaseTTL + time.Second)
+	second := f.claim(t)
+	require.NotNil(t, second, "an expired lease is claimable again")
+	assert.NotEqual(t, first.LeaseID, second.LeaseID)
+	assert.ErrorIs(t, f.s.CompleteTask(ctx, f.exec.ID, first.LeaseID, workflow.Outcome{}), ErrLeaseGone, "fenced")
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, second.LeaseID, workflow.Outcome{}))
+
+	// Suspending releases leases and stops claims.
+	_, err = f.s.SetExecutor(ctx, AdminCLI, f.exec.ID, "suspend", nil)
+	require.NoError(t, err)
+	_, err = f.s.ClaimTask(ctx, f.exec.ID, "", nil)
+	assert.ErrorIs(t, err, ErrForbidden)
+}
+
+func TestGrantFailureAndRetry(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	verifiedSignal(t, f.fixture, f.carl.ID, "+15550000003")
+	verifiedSignal(t, f.fixture, f.alice.ID, "+15550000001")
+	drain(t, f.fixture)
+	r := f.file(t)
+	f.approve(t, r.ID)
+	drain(t, f.fixture)
+
+	task := f.claim(t)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "db-2 unreachable", Retryable: true}))
+	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State)
+	assert.Nil(t, f.claim(t), "backing off")
+	f.clk.Add(11 * time.Second)
+	task = f.claim(t)
+	require.NotNil(t, task)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "db-2 unreachable", Retryable: true}))
+
+	// Past the retry limit it fails, and people hear about it.
+	f.clk.Add(DefaultGrantRetryLimit)
+	task = f.claim(t)
+	require.NotNil(t, task)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "db-2 unreachable", Retryable: true}))
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateFailed, g.State)
+	assert.Equal(t, "db-2 unreachable", g.LastError)
+	evs := events(drain(t, f.fixture))
+	assert.Contains(t, evs, "channel:grant_failed")
+	assert.Len(t, evs, 2, "requester and approver (who is also the owner)")
+
+	// Only the requester or an admin retries.
+	assert.ErrorIs(t, f.s.RetryGrant(ctx, human(f.bob), false, r.ID), ErrNotFound)
+	require.NoError(t, f.s.RetryGrant(ctx, human(f.carl), false, r.ID))
+	assert.Equal(t, workflow.StateProvisioning, f.grant(t, r.ID).State)
+	task = f.claim(t)
+	require.NotNil(t, task)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
+	assert.Contains(t, events(drain(t, f.fixture)), "channel:grant_active")
+
+	// A permanent failure fails at once.
+	r2 := f.file(t)
+	f.approve(t, r2.ID)
+	task = f.claim(t)
+	require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "over local limit"}))
+	assert.Equal(t, workflow.StateFailed, f.grant(t, r2.ID).State)
+}
+
+func TestRevokeNeverGivesUp(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	require.NoError(t, f.s.GrantRole(ctx, AdminCLI, f.bob.ID, RoleAdmin))
+	verifiedSignal(t, f.fixture, f.bob.ID, "+15550000002")
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{Installed: json.RawMessage(`{}`)}))
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: r.ID, ActorID: f.alice.ID, Approve: false, ExpectedRev: 1})
+	require.NoError(t, err)
+	drain(t, f.fixture)
+
+	for i := 0; i < 8; i++ {
+		task = f.claim(t)
+		require.NotNil(t, task, "attempt %d", i)
+		require.Equal(t, workflow.KindRevoke, task.Kind)
+		require.NoError(t, f.s.FailTask(ctx, f.exec.ID, task.LeaseID, workflow.Failure{Reason: "host down", Retryable: true}))
+		f.clk.Add(5 * time.Minute)
+	}
+	g := f.grant(t, r.ID)
+	assert.Equal(t, workflow.StateRevokeFailed, g.State)
+	items := drain(t, f.fixture)
+	var urgent int
+	for _, it := range items {
+		if it.Event == NRevokeFailed {
+			urgent++
+			assert.True(t, it.Urgent)
+		}
+	}
+	assert.Equal(t, 1, urgent, "admin bob hears once")
+	_, failed, err := f.s.GrantStats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, failed)
+
+	// It still succeeds eventually.
+	task = f.claim(t)
+	require.NotNil(t, task)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
+	assert.Equal(t, workflow.StateRevoked, f.grant(t, r.ID).State)
+	got, err := f.s.Request(ctx, r.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ReqClosed, got.State, "a workflow request closes when its grant is revoked")
+}
+
+func TestRevokeAlarmWithoutExecutor(t *testing.T) {
+	f := workflowFixture(t)
+	ctx := context.Background()
+	r := f.file(t)
+	f.approve(t, r.ID)
+	task := f.claim(t)
+	require.NoError(t, f.s.CompleteTask(ctx, f.exec.ID, task.LeaseID, workflow.Outcome{}))
+	f.clk.Add(2 * time.Hour) // lapses
+	_, err := f.s.RunTimers(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StateRevoking, f.grant(t, r.ID).State)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	assert.Equal(t, workflow.StateRevoking, f.grant(t, r.ID).State)
+	f.clk.Add(DefaultRevokeAlertAfter + time.Second)
+	require.NoError(t, f.s.RunGrantTimers(ctx))
+	assert.Equal(t, workflow.StateRevokeFailed, f.grant(t, r.ID).State, "no executor came")
+}

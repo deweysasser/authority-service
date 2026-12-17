@@ -71,6 +71,10 @@ func (m *Metrics) OnEvents(evs []store.Event) {
 			if e.Value > 0 {
 				m.Observe("approval_granted_duration_seconds", e.Value)
 			}
+		case store.EvGrantTask:
+			m.Inc("approval_grant_tasks_total", "instance", e.Labels["instance"], "kind", e.Labels["kind"],
+				"result", e.Labels["result"])
+			m.Observe("approval_grant_task_latency_seconds", e.Value, "kind", e.Labels["kind"])
 		case store.EvResult:
 			m.Inc("approval_results_total", "status", e.Status, "reason", e.Labels["reason"])
 			switch {

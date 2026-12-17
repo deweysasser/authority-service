@@ -66,11 +66,10 @@ type Store struct {
 	w, r *sql.DB
 	now  func() time.Time
 
-	workflowCheck WorkflowCheck
-	sealer        *seal.Sealer
-	executorAuth  func(ctx context.Context, id string) (name, state string, err error)
-	hooks         []TxHook
-	listeners     []func([]Event)
+	sealer      *seal.Sealer
+	hooks       []TxHook
+	grantPolicy GrantPolicy
+	listeners   []func([]Event)
 
 	statsProviders []StatsProvider
 
@@ -105,7 +104,8 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	w.SetMaxIdleConns(1)
 	w.SetConnMaxLifetime(0)
 	s := &Store{w: w, now: cfg.Now, events: map[*sql.Tx][]Event{}}
-	s.hooks = append(s.hooks, s.planNotifications)
+	s.hooks = append(s.hooks, s.planGrants, s.planNotifications)
+	s.statsProviders = append(s.statsProviders, s.grantGauges)
 	if err := s.migrate(ctx); err != nil {
 		_ = w.Close()
 		return nil, err

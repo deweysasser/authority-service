@@ -67,10 +67,6 @@ type StandingInput struct {
 
 var keyRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 
-// WorkflowCheck validates a standing request's workflow binding; set by the
-// workflow layer (nil: workflows are refused).
-type WorkflowCheck func(ctx context.Context, q Querier, instance string, schema scope.Schema) error
-
 // Querier is the read interface shared by *sql.DB and *sql.Tx.
 type Querier = querier
 
@@ -253,14 +249,8 @@ func (s *Store) checkWorkflow(ctx context.Context, tx *sql.Tx, in StandingInput)
 	if in.Workflow == "" {
 		return nil
 	}
-	if s.workflowCheck == nil {
-		return invalid("workflow %q: no workflows are configured", in.Workflow)
-	}
-	return s.workflowCheck(ctx, tx, in.Workflow, in.Scope)
+	return s.checkInstance(ctx, tx, in.Workflow, in.Scope, in.Duration)
 }
-
-// SetWorkflowCheck installs the workflow validator (see WorkflowCheck).
-func (s *Store) SetWorkflowCheck(f WorkflowCheck) { s.workflowCheck = f }
 
 // Standing returns a standing request by key.
 func (s *Store) Standing(ctx context.Context, key string) (StandingRequest, error) {

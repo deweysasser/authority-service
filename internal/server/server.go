@@ -97,6 +97,7 @@ func New(cfg Config) *Server {
 		register: newLimiter(registerInterval, registerBurst, cfg.Store.Now),
 		votes:    newLimiter(voteInterval, voteBurst, cfg.Store.Now),
 		creates:  newLimiter(createInterval, createBurst, cfg.Store.Now)}
+	s.grantView = s.grantDoc
 	cfg.Store.AddListener(s.onEvents)
 	cfg.Store.AddListener(cfg.Metrics.OnEvents)
 	return s
@@ -217,6 +218,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /admin/stats", hum(s.adminStats))
 	mux.Handle("GET /admin/version", hum(s.adminVersion))
 
+	s.mountExecutorAPI(mux)
 	for _, f := range s.extra {
 		f(mux)
 	}
@@ -425,6 +427,9 @@ func (s *Server) SlowTick(ctx context.Context) {
 		s.cfg.Logger.Error().Err(err).Msg("auto-close")
 	} else if n > 0 {
 		s.cfg.Logger.Info().Int("closed", n).Msg("auto-closed resolved requests")
+	}
+	if err := s.st.RunGrantTimers(ctx); err != nil {
+		s.cfg.Logger.Error().Err(err).Msg("grant timers")
 	}
 	if err := s.st.PurgeAuth(ctx); err != nil {
 		s.cfg.Logger.Error().Err(err).Msg("purge sessions")

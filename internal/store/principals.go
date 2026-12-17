@@ -243,10 +243,7 @@ func (s *Store) Authenticate(ctx context.Context, token string) (Principal, erro
 		}
 		p.Name, p.State = a.Name, a.State
 	case auth.KindExecutor:
-		if s.executorAuth == nil {
-			return Principal{}, ErrNotFound
-		}
-		name, state, err := s.executorAuth(ctx, pid)
+		name, state, err := s.executorAuthFn(ctx, pid)
 		if err != nil || (state != StateActive && state != StatePending) {
 			return Principal{}, ErrNotFound
 		}

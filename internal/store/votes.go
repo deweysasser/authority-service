@@ -236,7 +236,12 @@ func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.T
 	if out.Status == result.Pending || sameResult(in.Current, out) {
 		return nil
 	}
+	return s.recordResult(ctx, tx, req, out, now)
+}
 
+// recordResult appends a result revision and updates the request.
+func (s *Store) recordResult(ctx context.Context, tx *sql.Tx, req Request, out result.Result, now time.Time) error {
+	id := req.ID
 	rev := req.Revision + 1
 	var scopeJSON sql.NullString
 	if out.Scope != nil {
