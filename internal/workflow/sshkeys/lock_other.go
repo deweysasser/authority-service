@@ -15,6 +15,8 @@ func ownedByAccount(fs.FileInfo, string) bool { return true }
 
 func asRootFor(string) bool { return false }
 
+func ownedByRoot(fs.FileInfo) bool { return false }
+
 func chownIn(*os.Root, string, string) error { return nil }
 
 func chownFile(*os.File, string) {}

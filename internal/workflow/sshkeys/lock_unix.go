@@ -51,6 +51,12 @@ func ownedByAccount(fi fs.FileInfo, account string) bool {
 	return ok && int(st.Uid) == uid
 }
 
+// ownedByRoot reports whether fi is owned by root.
+func ownedByRoot(fi fs.FileInfo) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == 0
+}
+
 // asRootFor reports whether edits for account run with root's privileges.
 func asRootFor(account string) bool {
 	uid, _, ok := accountIDs(account)

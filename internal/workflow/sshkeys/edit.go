@@ -140,7 +140,7 @@ func makeKeyDir(dir, owner string) error {
 		if err != nil {
 			return err
 		}
-		if !ownedByAccount(st, owner) && !ownedByAccount(st, "root") {
+		if !ownedByAccount(st, owner) && !ownedByRoot(st) {
 			return fmt.Errorf("%s is not owned by %s or root", parent, owner)
 		}
 	}
@@ -170,9 +170,11 @@ func (localEditor) edit(ctx context.Context, r editReq) ([]string, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	if st, err := root.Stat("."); err != nil || !ownedByAccount(st, r.owner) {
+	if st, err := root.Stat("."); err != nil || !(ownedByAccount(st, r.owner) || ownedByRoot(st)) {
 		// Running as root for another account: only that account's own
-		// directory is edited (a swapped ~/.ssh is refused).
+		// directory, or a root-owned one, is edited (a ~/.ssh swapped for
+		// another account's is refused). Inside, os.Root never follows a
+		// symlink out of the directory.
 		return nil, fmt.Errorf("%s is not owned by %s", dir, r.owner)
 	}
 
