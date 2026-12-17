@@ -6,6 +6,7 @@ package netguard
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -27,6 +28,8 @@ type Config struct {
 	// AllowHTTP permits plain http (tests only).
 	AllowHTTP bool
 	Timeout   time.Duration
+	// TLS overrides the TLS configuration (tests: trust a test CA).
+	TLS *tls.Config
 }
 
 // blocked are the non-public ranges (beyond what netip's predicates cover).
@@ -98,6 +101,7 @@ func (c Config) Client() *http.Client {
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   c.Timeout,
 		ResponseHeaderTimeout: c.Timeout,
+		TLSClientConfig:       c.TLS,
 	}
 	return &http.Client{Transport: tr, Timeout: c.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
