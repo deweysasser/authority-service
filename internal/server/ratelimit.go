@@ -43,7 +43,12 @@ func (l *limiter) allow(key string) bool {
 		if len(l.buckets) >= maxBuckets {
 			// Full of drained buckets: new keys share one overflow bucket.
 			// Nobody's drained bucket is forgotten, and newcomers are
-			// limited together rather than locked out.
+			// limited together rather than locked out. Filling the table
+			// takes maxBuckets distinct addresses (IPv6 /64s) draining
+			// buckets within a refill window; an attacker with that much
+			// address space can flood the server anyway, so the tradeoff
+			// favours never resetting a drained bucket and bounded memory
+			// over fairness to newcomers during such a flood.
 			key = overflowKey
 			b = l.buckets[key]
 		}
