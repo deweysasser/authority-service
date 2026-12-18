@@ -119,9 +119,9 @@ Roles are held only by humans. `admin` implies the other two.
 
 | Role | Grants |
 |---|---|
-| `admin` | Everything below; audit log API (`GET /admin/audit`); workflow instances and executors; granting and revoking roles in the web UI; retrying any failed grant; creating or changing workflow-backed standing requests |
+| `admin` | Everything below; workflow instances and executors; granting and revoking roles in the web UI; retrying any failed grant; creating or changing workflow-backed standing requests |
 | `actor_admin` | List actors; approve, reject, suspend, resume actors (`/admin/actors`, `/actors`) |
-| `view_all` | See every request; stats (`GET /admin/stats`), version, dashboard; the audit log page (`/audit`) |
+| `view_all` | See every request; stats (`GET /admin/stats`), version, dashboard; audit log (`GET /admin/audit`, `/audit`) |
 
 Roles are granted with `admin grant` (offline) or by an admin on the web UI's
 actors page. An admin cannot revoke their own `admin` role in the web UI.
@@ -615,9 +615,9 @@ Actions: `request.create`, `request.vote`, `request.result`, `request.reroute`,
 `grant.provision`, `grant.update`, `grant.revoke`, `grant.retry`,
 `grant.fail`, `grant.revoke_fail`.
 
-Read it with `GET /admin/audit` (admin; filters `action` prefix and `target`,
-cursor paging, `limit` ≤500, default 100) or the web UI's `/audit` page
-(`view_all`). The
+Read it with `GET /admin/audit` (filters `action` prefix and `target`,
+cursor paging, `limit` ≤500, default 100) or the web UI's `/audit` page;
+both need `view_all`. The
 audit log is not purged by retention. The process log carries a separate
 stream of events; see [observability.md](observability.md).
 

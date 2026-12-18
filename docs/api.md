@@ -264,7 +264,7 @@ C = client, H = human, A = agent, X = executor, — = no token.
 | POST | `/lease/{id}/failure` | X | [Failure](#post-leaseidfailure) |
 | GET | `/admin/actors` | H `actor_admin` | [Admin](#admin-endpoints) |
 | POST | `/admin/actor/{id}/{verb}` | H `actor_admin` | [Admin](#admin-endpoints) |
-| GET | `/admin/audit` | H `admin` | [Admin](#admin-endpoints) |
+| GET | `/admin/audit` | H `view_all` | [Admin](#admin-endpoints) |
 | GET | `/admin/stats` | H `view_all` | [Admin](#admin-endpoints) |
 | GET | `/admin/version` | H `view_all` | [Admin](#admin-endpoints) |
 | PUT | `/admin/workflows/{name}` | H `admin` | [Admin](#admin-endpoints) |
@@ -1103,7 +1103,7 @@ account `403 forbidden`; acting on an admin without being admin `403
 forbidden`; illegal transition `409 conflict`. Suspending or rejecting
 re-routes the actor's open seats; resuming routes them back.
 
-### GET /admin/audit (`admin`)
+### GET /admin/audit (`view_all`)
 
 | Query | Meaning |
 |---|---|
