@@ -22,8 +22,9 @@ type VoteInput struct {
 	ActorID   string
 	Approve   bool
 	Scope     scope.Values   // approvals: narrowed scope; missing fields keep the requested value
-	Duration  *time.Duration // approvals: nil means the requested duration
-	EndNow    bool           // approvals: valid_until = now (ends an existing approval)
+	Duration  *time.Duration // approvals: how long, from when enough approve; nil means as requested
+	Until     *time.Time     // approvals: not past this; nil means as requested
+	EndNow    bool           // approvals: until = now (ends an existing approval)
 	Note      string
 	// ExpectedRev is the seat's current vote_rev (0 if it hasn't voted). A
 	// mismatch means someone else changed the seat's vote: ErrVoteConflict.
@@ -76,7 +77,7 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 	}
 	err := s.write(ctx, func(tx *sql.Tx) error {
 		now := s.now()
-		req, err := loadRequest(ctx, tx, in.RequestID)
+		req, err := loadRequest(ctx, tx, in.RequestID, now)
 		if err != nil {
 			return err
 		}
@@ -92,6 +93,12 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		case ReqPending, ReqApproved, ReqRejected:
 		default:
 			return fmt.Errorf("%w: request is %s", ErrClosed, req.State)
+		}
+		// A rejected request stays open to changed minds, but not to a first
+		// approval after the asker stopped waiting: that would start the clock
+		// of approvals given long ago.
+		if in.Approve && !in.EndNow && req.ApprovedAt == nil && req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
+			return fmt.Errorf("%w: the request expired at %s without being approved", ErrClosed, req.ExpiresAt.Format(time.RFC3339))
 		}
 		cur := seat.Vote
 		curRev := 0
@@ -115,7 +122,7 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		}
 
 		var granted scope.Values
-		var until *time.Time
+		var limit scope.Limit
 		if in.Approve {
 			switch {
 			case in.EndNow:
@@ -123,26 +130,28 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 					return invalid("end-now applies to an existing approval")
 				}
 				granted = cur.Scope
-				until = &now
+				limit.Until = &now
 			default:
 				if granted, err = req.Scope.Grant(in.Scope); err != nil {
 					return err
 				}
-				d, err := req.Duration.Grant(in.Duration)
-				if err != nil {
+				if limit, err = req.Duration.Grant(scope.Limit{Duration: in.Duration, Until: in.Until}, now); err != nil {
 					return err
 				}
-				if d != nil {
-					t := now.Add(*d)
-					until = &t
+				// The clock doesn't restart for a later vote, so a duration
+				// may already be used up.
+				if at := req.ApprovedAt; at != nil && limit.Duration != nil && !at.Add(*limit.Duration).After(now) {
+					return invalid("%s counted from %s, when this request was first approved, is already over: "+
+						"give a longer duration (at most what was requested), end the approval, or ask for a new request",
+						*limit.Duration, at.UTC().Format(time.RFC3339))
 				}
 			}
-		} else if len(in.Scope) > 0 || in.Duration != nil || in.EndNow {
-			return invalid("a reject takes no scope or duration")
+		} else if len(in.Scope) > 0 || in.Duration != nil || in.Until != nil || in.EndNow {
+			return invalid("a reject takes no scope, duration or until")
 		}
 
 		if in.Approve && !in.EndNow && actor == "human" {
-			if err := s.checkEvidence(ctx, tx, &req, seat.Seat, curRev+1, granted, until, now, in.Evidence); err != nil {
+			if err := s.checkEvidence(ctx, tx, &req, seat.Seat, curRev+1, granted, limit, in.Evidence); err != nil {
 				return err
 			}
 		}
@@ -152,12 +161,16 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 			b, _ := json.Marshal(granted)
 			scopeJSON = sql.NullString{String: string(b), Valid: true}
 		}
+		var durMS sql.NullInt64
+		if limit.Duration != nil {
+			durMS = sql.NullInt64{Int64: limit.Duration.Milliseconds(), Valid: true}
+		}
 		chain, _ := json.Marshal(seat.chainIDs)
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO votes (request_id, seat_no, vote_rev, approve, scope, valid_until, note, actor_id, chain, at,
+			INSERT INTO votes (request_id, seat_no, vote_rev, approve, scope, duration_ms, until, note, actor_id, chain, at,
 			  auth_time, evidence)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			req.ID, seat.Seat, curRev+1, in.Approve, scopeJSON, nullMS(until), in.Note, in.ActorID, string(chain),
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			req.ID, seat.Seat, curRev+1, in.Approve, scopeJSON, durMS, nullMS(limit.Until), in.Note, in.ActorID, string(chain),
 			toMS(now), nullMS(in.AuthTime), sql.NullString{String: in.Evidence, Valid: in.Evidence != ""}); err != nil {
 			return err
 		}
@@ -166,8 +179,11 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 			choice = "approve"
 		}
 		detail := map[string]any{"seat": seat.Seat, "choice": choice, "vote_rev": curRev + 1}
-		if until != nil {
-			detail["valid_until"] = until.Format(time.RFC3339)
+		if limit.Duration != nil {
+			detail["duration"] = limit.Duration.String()
+		}
+		if limit.Until != nil {
+			detail["until"] = limit.Until.UTC().Format(time.RFC3339)
 		}
 		if in.EndNow {
 			detail["end_now"] = true
@@ -182,9 +198,9 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 			return err
 		}
 		ev := Event{Kind: EvVote, RequestID: req.ID, Seat: seat.Seat, Actor: in.ActorID, Status: choice,
-			Labels: map[string]string{"voter_kind": actor, "narrowed": narrowedLabel(&req, in, granted, until, now)}}
-		if until != nil {
-			ev.Value = until.Sub(now).Seconds()
+			Labels: map[string]string{"voter_kind": actor, "narrowed": narrowedLabel(&req, in, granted, limit)}}
+		if end := limit.End(now); end != nil {
+			ev.Value = end.Sub(now).Seconds()
 		}
 		if cur != nil {
 			ev.PrevActor, ev.PrevStatus = cur.By.ID, cur.Choice
@@ -232,13 +248,13 @@ func seatFor(r *Request, actorID string) *Seat {
 // recompute runs the result function on the request's current votes and
 // records a new result revision if anything changed (spec §4.6).
 func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.Time) error {
-	req, err := loadRequest(ctx, tx, id)
+	req, err := loadRequest(ctx, tx, id, now)
 	if err != nil {
 		return err
 	}
 	in := result.Input{
 		Seats: len(req.Seats), Quorum: req.Quorum, Veto: req.Veto, MinHuman: req.MinHumanApprovals,
-		Schema: req.Scope, Now: now, Current: result.Result{Status: result.Pending},
+		Schema: req.Scope, Start: req.ApprovedAt, Now: now, Current: result.Result{Status: result.Pending},
 	}
 	if req.Result != nil {
 		in.Current = result.Result{
@@ -252,7 +268,7 @@ func (s *Store) recompute(ctx context.Context, tx *sql.Tx, id string, now time.T
 		}
 		in.Votes = append(in.Votes, result.Vote{
 			Seat: st.Seat, Approve: st.Vote.Choice == "approve", Human: st.Vote.By.Kind == "human",
-			Scope: st.Vote.Scope, ValidUntil: st.Vote.ValidUntil,
+			Scope: st.Vote.Scope, Limit: st.Vote.limit(),
 		})
 	}
 	out := result.Compute(in)
@@ -286,13 +302,14 @@ func (s *Store) recordResult(ctx context.Context, tx *sql.Tx, req Request, out r
 	case req.State != ReqClosed:
 		state = string(out.Status)
 	}
-	var validUntil sql.NullInt64
+	var validUntil, approvedAt sql.NullInt64
 	if out.Status == result.Approved {
-		validUntil = nullMS(out.ValidUntil)
+		validUntil, approvedAt = nullMS(out.ValidUntil), nullMS(&now)
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE requests SET state = ?, revision = ?, result_valid_until = ?, resolved_at = COALESCE(resolved_at, ?)
-		WHERE id = ?`, state, rev, validUntil, toMS(now), id); err != nil {
+		UPDATE requests SET state = ?, revision = ?, result_valid_until = ?, resolved_at = COALESCE(resolved_at, ?),
+		  approved_at = COALESCE(approved_at, ?)
+		WHERE id = ?`, state, rev, validUntil, toMS(now), approvedAt, id); err != nil {
 		return err
 	}
 	detail := map[string]any{"status": string(out.Status), "reason": out.Reason, "revision": rev,
@@ -411,7 +428,7 @@ func IsWidened(err error) bool { return errors.Is(err, scope.ErrWidened) }
 
 // narrowedLabel classifies an approval for metrics: scope, duration, both
 // or none narrowed relative to the request.
-func narrowedLabel(req *Request, in VoteInput, granted scope.Values, until *time.Time, now time.Time) string {
+func narrowedLabel(req *Request, in VoteInput, granted scope.Values, limit scope.Limit) string {
 	if !in.Approve || in.EndNow {
 		return "none"
 	}
@@ -422,7 +439,12 @@ func narrowedLabel(req *Request, in VoteInput, granted scope.Values, until *time
 			sc = true
 		}
 	}
-	du := req.Duration != nil && until != nil && until.Sub(now) < time.Duration(req.Duration.Requested)
+	var p scope.DurationPolicy
+	if req.Duration != nil {
+		p = *req.Duration
+	}
+	du := (limit.Duration != nil && (p.Requested == 0 || *limit.Duration < time.Duration(p.Requested))) ||
+		(limit.Until != nil && (p.Until == nil || limit.Until.Before(*p.Until)))
 	switch {
 	case sc && du:
 		return "both"
@@ -439,7 +461,7 @@ func narrowedLabel(req *Request, in VoteInput, granted scope.Values, until *time
 // nonce bound to exactly this vote. The UI verified the token's signature
 // when it took it from the IdP; executors verify it again.
 func (s *Store) checkEvidence(ctx context.Context, tx *sql.Tx, req *Request, seat, rev int, granted scope.Values,
-	until *time.Time, now time.Time, token string) error {
+	limit scope.Limit, token string) error {
 	id, ok, err := requestWorkflow(ctx, tx, req.ID)
 	if err != nil || !ok {
 		return err
@@ -463,8 +485,11 @@ func (s *Store) checkEvidence(ctx context.Context, tx *sql.Tx, req *Request, sea
 		}
 		b.ReqIssuer, b.ReqSubject = iss.String, sub.String
 	}
-	if until != nil {
-		b.DurationMS = toMS(*until) - toMS(now)
+	if limit.Duration != nil {
+		b.DurationMS = limit.Duration.Milliseconds()
+	}
+	if limit.Until != nil {
+		b.UntilMS = toMS(*limit.Until)
 	}
 	nonce := b.Nonce()
 	if token == "" {

@@ -231,19 +231,23 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 			lapsing bool
 		}
 		var list []due
-		rows, err := tx.QueryContext(ctx, `SELECT r.id, r.created_at, r.expires_at, s.seat_no, s.assignee_id
+		// Seats without a vote, and those whose approval had an "until" that
+		// passed before enough others approved.
+		rows, err := tx.QueryContext(ctx, `SELECT r.id, r.created_at, r.expires_at, s.seat_no, s.assignee_id,
+			    v.vote_rev, v.at, v.until
 			FROM requests r JOIN seats s ON s.request_id = r.id
-			WHERE r.state = 'pending'
-			  AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.request_id = r.id AND v.seat_no = s.seat_no)`)
+			LEFT JOIN votes v ON v.request_id = r.id AND v.seat_no = s.seat_no
+			  AND v.vote_rev = (SELECT max(w.vote_rev) FROM votes w WHERE w.request_id = r.id AND w.seat_no = s.seat_no)
+			WHERE r.state = 'pending' AND (v.vote_rev IS NULL OR v.until <= ?)`, toMS(now))
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var id, actor string
 			var created int64
-			var exp sql.NullInt64
+			var exp, voteRev, votedAt, until sql.NullInt64
 			var seat int
-			if err := rows.Scan(&id, &created, &exp, &seat, &actor); err != nil {
+			if err := rows.Scan(&id, &created, &exp, &seat, &actor, &voteRev, &votedAt, &until); err != nil {
 				rows.Close()
 				return err
 			}
@@ -254,6 +258,16 @@ func (s *Store) RunReminders(ctx context.Context) (int, error) {
 					list = append(list, due{req: id, seat: seat, actor: actor, kind: "expiring", note: "expires soon"})
 					continue
 				}
+			}
+			if voteRev.Valid {
+				// Ask again as soon as the approval runs out, unless the
+				// voter ended it themselves.
+				since := now.Sub(fromMS(until.Int64))
+				if until.Int64 > votedAt.Int64 || since >= RemindAfter {
+					list = append(list, due{req: id, seat: seat, actor: actor, note: "your approval ended before enough others approved",
+						kind: fmt.Sprintf("revote-%d-%d", voteRev.Int64, int(since/RemindEvery))})
+				}
+				continue
 			}
 			if since := now.Sub(c); since >= RemindAfter {
 				k := int((since - RemindAfter) / RemindEvery)

@@ -178,10 +178,10 @@ format):
 | `justification` | ≤8000 chars | ≤8000 chars | Asker's text, Markdown, shown sanitized |
 | `question` | ≤1000 chars | from standing | |
 | `scope` | schema `{"fields": [...]}` | values `{"field": value}` | See [Scope](#scope) |
-| `duration` | `{"requested": "4h", "required": bool}` | `{"requested": ...}` ≤ standing maximum | See [Duration](#duration-valid_until-lapse-and-end) |
+| `duration` | `{"requested": "4h", "until": "<time>", "required": bool}` | `{"requested": ..., "until": ...}`, `requested` ≤ standing maximum | See [Duration](#duration-valid_until-lapse-and-end) |
 | `fresh_auth` | optional, e.g. `"10m"` | may only tighten the standing value | See [Step-up](#step-up-authentication) |
 | `priority` | `low`, `normal` (default), `high` | same | Inbox order, channel filtering |
-| `expires_at` | RFC 3339, must be in the future | default: now + standing `default_expiry` | See [Expiry](#expiry) |
+| `expires_at` | RFC 3339, must be in the future; default 24h if `quorum` > 1 | default: now + standing `default_expiry`, else the same | See [Expiry](#expiry) |
 | `revisable` | default `true` | default `true` | `false` closes the request together with its first result |
 | `callback` | https URL ≤2048 chars on the client's allowlist | same (clients only) | See [notifications.md](notifications.md) |
 | `context` | JSON object ≤16 KiB | same | Opaque to the server, shown to approvers |
@@ -210,10 +210,10 @@ Fields of the request document (what `GET /request/{id}` returns):
 | `quorum`, `veto`, `min_human_approvals`, `priority`, `revisable` | Policy |
 | `context` | As filed |
 | `seats` | See [Seats and panels](#seats-and-panels) |
-| `tally` | `{approve, reject, not_voted}` over current votes |
+| `tally` | `{approve, reject, not_voted}` over current votes. While pending, an approval whose `until` has passed counts as not voted |
 | `result` | The latest result revision, or `null` |
 | `history` | Every result revision, oldest first |
-| `created_at`, `expires_at`, `resolved_at`, `closed_at` | Timestamps (`resolved_at` = first result) |
+| `created_at`, `expires_at`, `approved_at`, `resolved_at`, `closed_at` | Timestamps (`approved_at` = the requirements were first met, which starts durations; `resolved_at` = first result) |
 | `acted_on`, `close_note` | Set by close (`close_note` by withdraw too) |
 | `url` | `{public-url}/r/{id}`, the approval page |
 | `server_time` | The server's clock, for comparing with `valid_until` |
@@ -241,7 +241,7 @@ approval. Long-polls and `approval watch` stop at terminal.
 | From | To | Trigger |
 |---|---|---|
 | pending | approved | Live approvals reach quorum and `min_human_approvals` |
-| pending | rejected | A reject with veto (`veto`), or quorum unreachable (`no-quorum`), including because an earlier approval ran out or was ended while the request was pending |
+| pending | rejected | A reject with veto (`veto`), or quorum unreachable because of rejects (`no-quorum`) |
 | pending | withdrawn | Asker withdraws |
 | pending | expired | `expires_at` passes (checked every second) |
 | approved | approved | New revision: granted scope or `valid_until` changed (a vote narrowed, or the earliest approval ran out while others still meet quorum) |
@@ -274,14 +274,15 @@ requester for a self-filed case.
 - The requester of a case never holds or controls a seat.
 - The seat's assignee, or **any human in its chain**, may vote the seat.
 - The inbox (`GET /me/inbox`, `approval inbox`) lists pending requests where the
-  caller is a seat's assignee and the seat has not voted, `high` priority
-  first, then oldest first.
+  caller is a seat's assignee and the seat has not voted, or its approval's
+  `until` passed before enough others approved. `high` priority first, then
+  oldest first.
 
 ## Votes and vote revisions
 
 A vote is `approve` or `reject`, with, for an approval, an optional narrowed
-scope and duration, and for either a note (≤2000 chars, visible to everyone on
-the request).
+scope, duration and `until`, and for either a note (≤2000 chars, visible to
+everyone on the request).
 
 - Each seat has a sequence of votes numbered `vote_rev` 1, 2, 3, ...; the
   highest is current. Earlier votes stay in the database.
@@ -290,7 +291,7 @@ the request).
   changed the seat's vote. The CLI fills it in automatically.
 - Votes are accepted while the request is `pending`, `approved` or `rejected`.
   After close, `409 closed`.
-- A reject takes no scope or duration.
+- A reject takes no scope, duration or `until`.
 - An agent may change only its own vote; it cannot overwrite a vote cast by a
   human on the same seat. A human up the chain may overwrite an agent's vote.
 - An agent may not vote on a request with `fresh_auth` (`403`).
@@ -323,23 +324,23 @@ asked for. `server_time` in every document lets the asker compare clocks.
 ### How the result is computed
 
 `internal/result.Compute`, run in the transaction of every vote, and by the
-timer (every second) when an approved result's `valid_until` passes. A
-**pending** request is not recomputed when a partial approval runs out: the
-next vote does that, and the expired approval counts as a used seat, so that
-vote can give `no-quorum`. Its voter can vote again, but the request doesn't
-come back to their inbox.
+timer (every second) when an approved result's `valid_until` passes. When an
+approval's `until` passes while the request is pending, the result doesn't
+change: the seat goes back to its assignee's inbox with a reminder.
 
 1. If the current result is `lapsed`, it stays (terminal).
-2. **Live approvals** are approve votes whose `valid_until` is unset or in the
-   future.
+2. **Live approvals** are approve votes that haven't ended: their `until` is
+   unset or in the future, and so is `approved_at` + their duration. Before
+   `approved_at` is set, durations don't count down.
 3. With `veto`, any current reject → `rejected` (`veto`).
 4. If live approvals ≥ `quorum` and live human approvals ≥
    `min_human_approvals` → `approved` (`quorum`). Scope = intersection of the
-   live approvals' scopes; `valid_until` = the earliest of theirs.
+   live approvals' scopes; `valid_until` = the earliest end among them.
 5. If the current result was `approved` and step 4 fails: `lapsed` if any
    approval has run out (or was ended), else `rejected` (`quorum-lost`).
-6. If live approvals + unvoted seats < `quorum`, or live human approvals +
-   unvoted seats < `min_human_approvals` → `rejected` (`no-quorum`). A
+6. If live approvals + open seats < `quorum`, or live human approvals +
+   open seats < `min_human_approvals` → `rejected` (`no-quorum`). Open seats
+   haven't voted, or their approval has ended and they can approve again. A
    rejecting seat is judged on its current vote, even though it could change.
 7. Otherwise the current result stands (`pending` stays `pending`, `rejected`
    stays `rejected`).
@@ -398,32 +399,51 @@ requested value.
 
 ## Duration, valid_until, lapse and end
 
-The duration policy is `{"requested": "<duration>", "required": <bool>}`.
-`requested` is 0..720h (30 days). `required: true` needs a non-zero
-`requested`; a workflow-backed standing request must have it if the instance
-has no native expiry or sets a `max_duration`.
+An approval can be limited in two ways, separately or together:
 
-How a vote's duration is chosen:
-
-| Vote gives a duration | Request has `requested` | Granted |
+| | `duration`: "for up to 30 minutes" | `until`: "not past 18:00" |
 |---|---|---|
-| no | yes | `requested` |
-| no | no | open-ended (no `valid_until`) |
-| yes, ≤ `requested` | yes | the given duration |
-| yes, > `requested` | yes | refused, `422 duration-too-long` |
-| yes, ≤720h | no | the given duration |
+| Clock | Starts when enough people have approved | A fixed time, whenever people approve |
+| Before enough have approved | Doesn't run down | Can pass: that seat is asked again and the request stays pending |
 
-- An approval's `valid_until` = vote time + granted duration. Re-voting
-  restarts it from the new vote time; there is no other extension. To extend,
-  file a new request (optionally with `renews`).
+The asker's duration policy is `{"requested": "<duration>", "until": "<time>",
+"required": <bool>}`, each optional. `requested` is 0..720h (30 days); `until`
+must be in the future and within 720h. `required: true` needs one of the two. A
+workflow-backed standing request must have `requested` and `required` if the
+instance has no native expiry or sets a `max_duration`. A standing request
+can't have an `until`; each case may give its own.
+
+What a vote grants:
+
+| The vote gives | The request has | Granted |
+|---|---|---|
+| nothing | | what was requested; open-ended if nothing was |
+| a duration ≤ `requested` | `requested` | the given duration |
+| a duration > `requested` | `requested` | refused, `422 duration-too-long` |
+| an `until` not after the requested one | `until` | the given `until` |
+| a later `until` | `until` | refused, `422 duration-too-long` |
+| either (≤720h) | not that one | the given limit, as well as the requested one |
+
+- **The clock** starts when the approval requirements are first met (the
+  document's `approved_at`), and starts once. An approval ends at
+  `approved_at` + its duration, or at its `until`, whichever comes first. If
+  Alice gives 30 minutes and Bob, approving later, an hour, the result ends 30
+  minutes after Bob's approval.
+- A later vote can shorten the time, not restart it, even if the approval was
+  taken back in between. A duration that is already over counted from
+  `approved_at` is refused (`422 invalid`). To extend, file a new request
+  (optionally with `renews`).
+- With a workflow, the clock starts at the approval, not when the key or
+  certificate is installed.
 - The result's `valid_until` is the earliest among live approvals.
 - When an approved result's `valid_until` passes (timer, every second), it is
   recomputed: re-issued with the next `valid_until` if quorum still
   holds, else **lapsed**. The asker is told either way.
 - **End now** (`approval end`, or a vote with duration `"0"`): the seat's
-  existing approval is re-cast with `valid_until` = now and the same scope. It
+  existing approval is re-cast with `until` = now and the same scope. It
   applies only to a current approval of that seat. It usually lapses the
-  result.
+  result; on a pending request it takes the approval back and the seat can
+  vote again.
 - **Relinquish** (`approval done`, `POST /request/{id}/relinquish`): the
   requester of a case lapses its own approved result at once (reason
   `relinquished`), including on a closed request.
@@ -452,9 +472,14 @@ How a vote's duration is chosen:
 
 `expires_at` bounds how long a request may stay **pending**. The server checks
 every second; a pending request past `expires_at` becomes `expired` (terminal)
-and the asker is told. It has no effect once there is a result. `ask
+and the asker is told. Once a request has been approved it has no effect; one
+that was only rejected can't be approved any more after it (`409 closed`). `ask
 --expires 2h` sets it relative to now. A case without `expires_at` gets the
 standing request's `default_expiry`, if any.
+
+A request that needs more than one approval and has neither gets **24 hours**,
+so that a first approval doesn't wait forever for the others. A request with a
+duration `until` expires then at the latest: nobody can approve it afterwards.
 
 ## Standing requests and cases
 

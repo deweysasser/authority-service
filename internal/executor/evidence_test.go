@@ -70,7 +70,6 @@ func TestVerifyEvidence(t *testing.T) {
 		"no auth_time":          vote(idp, "fay", 2, granted, func(c map[string]any) { delete(c, "auth_time") }),
 		"other nonce":           vote(idp, "fay", 2, granted, func(c map[string]any) { c["nonce"] = "ae1.x" }),
 		"other audience":        vote(idp, "fay", 2, granted, func(c map[string]any) { c["aud"] = "someone-else" }),
-		"too short":             vote(idp, "fay", 2, granted, func(c map[string]any) { c["iat"] = now.Add(-2 * time.Hour).Unix() }),
 	} {
 		err := check(vote(idp, "dana", 1, granted, nil), ev)
 		assert.True(t, workflow.IsPermanent(err), "%s: %v", name, err)
@@ -110,6 +109,39 @@ func TestVerifyEvidence(t *testing.T) {
 	tt.Requester.Subject = ""
 	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "no requester identity")
 
+	// Limits. at signs an approval given at iat for a duration (0: none)
+	// and an until (nil: none).
+	rev := 1
+	at := func(sub string, seat int, iat time.Time, d time.Duration, end *time.Time) workflow.Evidence {
+		e := workflow.Evidence{Seat: seat, VoteRev: rev, Scope: granted, DurationMS: d.Milliseconds()}
+		if end != nil {
+			e.UntilMS = end.UnixMilli()
+		}
+		b := workflow.Binding{Instance: "root-ssh", RequestID: "r1", Requester: "erin", ReqIssuer: idp.URL,
+			ReqSubject: "erin-sub", Schema: schema, Seat: seat, VoteRev: rev, Scope: granted, DurationMS: e.DurationMS, UntilMS: e.UntilMS}
+		e.Token = idp.Sign(map[string]any{"iss": idp.URL, "aud": idp.ClientID, "sub": sub, "iat": iat.Unix(),
+			"exp": iat.Add(time.Minute).Unix(), "auth_time": iat.Unix(), "nonce": b.Nonce(), "groups": []string{"sre"}})
+		return e
+	}
+	early, soon := now.Add(-5*time.Hour), now.Add(30*time.Minute)
+	assert.NoError(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, now, time.Hour, nil)),
+		"an early approval's duration counts from the last one")
+	assert.NoError(t, check(at("dana", 1, early, 0, &until), at("fay", 2, now, time.Hour, &until)), "until alone is a limit")
+	assert.Error(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, early, time.Hour, nil)),
+		"nobody approved late enough to start the clock now")
+	assert.Error(t, check(at("dana", 1, now, time.Hour, &soon), at("fay", 2, now, time.Hour, nil)), "past dana's until")
+	assert.Error(t, check(at("dana", 1, now, 0, nil), at("fay", 2, now, time.Hour, nil)), "no time limit at all")
+	assert.Error(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, early, time.Hour, nil),
+		at("gus", 3, now, time.Minute, nil)), "an approval that doesn't count can't move the clock")
+	old := at("dana", 1, early, 24*time.Hour, nil)
+	rev = 2
+	later1 := at("dana", 1, early.Add(time.Minute), time.Hour, nil)
+	rev = 1
+	assert.Error(t, check(old, later1, at("fay", 2, early, 24*time.Hour, nil)), "a superseded vote doesn't count")
+	moved := at("fay", 2, now, time.Hour, &soon)
+	moved.UntilMS = until.UnixMilli()
+	assert.Error(t, check(at("dana", 1, now, time.Hour, nil), moved), "until is signed")
+
 	// The task may be narrower than the votes.
 	tt = task
 	tt.Evidence = two
@@ -120,4 +152,15 @@ func TestVerifyEvidence(t *testing.T) {
 	assert.Error(t, check(two...))
 	cfg.RequireClaims = []string{"groups=sre"}
 	assert.NoError(t, check(two...))
+}
+
+func TestLastingSlack(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	as := []approval{{seat: 1, signed: t0.Add(-time.Hour), duration: time.Hour}, {seat: 2, signed: t0, duration: time.Hour}}
+	end := t0.Add(time.Hour + evidenceSlack)
+	kept, _ := lasting(as, end)
+	assert.Len(t, kept, 2)
+	kept, reasons := lasting(as, end.Add(time.Millisecond))
+	assert.Empty(t, kept)
+	assert.Len(t, reasons, 2)
 }

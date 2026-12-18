@@ -37,7 +37,7 @@ func grant(t *testing.T, v scope.Values) scope.Values {
 func at(d time.Duration) *time.Time { x := t0.Add(d); return &x }
 
 func approve(t *testing.T, seat int, human bool, sc scope.Values, until *time.Time) Vote {
-	return Vote{Seat: seat, Approve: true, Human: human, Scope: grant(t, sc), ValidUntil: until}
+	return Vote{Seat: seat, Approve: true, Human: human, Scope: grant(t, sc), Limit: scope.Limit{Until: until}}
 }
 
 func reject(seat int) Vote { return Vote{Seat: seat, Human: true} }
@@ -197,4 +197,60 @@ func TestResolvedNeverReturnsToPending(t *testing.T) {
 	i := in(3, 2, false) // no votes at all now: would be pending
 	i.Current = rejected
 	assert.Equal(t, rejected, Compute(i))
+}
+
+// upTo is an approval for a duration.
+func upTo(t *testing.T, seat int, d time.Duration) Vote {
+	v := approve(t, seat, true, nil, nil)
+	v.Limit.Duration = &d
+	return v
+}
+
+func TestDurationStartsWhenEnoughApprove(t *testing.T) {
+	// Alice gave 30 minutes long ago; she still counts when Bob approves,
+	// and the shortest duration runs from then.
+	i := in(2, 2, true, upTo(t, 1, 30*time.Minute))
+	i.Now = t0.Add(5 * time.Hour)
+	assert.Equal(t, Pending, Compute(i).Status, "a duration doesn't run down while waiting")
+
+	i.Votes = append(i.Votes, upTo(t, 2, time.Hour))
+	r := Compute(i)
+	assert.Equal(t, Approved, r.Status)
+	assert.Equal(t, at(5*time.Hour+30*time.Minute), r.ValidUntil)
+
+	// Once started, the clock stays where it is.
+	i.Start, i.Current = at(5*time.Hour), r
+	i.Votes[0] = upTo(t, 1, 20*time.Minute)
+	i.Now = t0.Add(5*time.Hour + 10*time.Minute)
+	r = Compute(i)
+	assert.Equal(t, at(5*time.Hour+20*time.Minute), r.ValidUntil, "a later vote shortens, counted from the same start")
+
+	i.Current, i.Now = r, t0.Add(5*time.Hour+20*time.Minute)
+	assert.Equal(t, Lapsed, Compute(i).Status)
+}
+
+func TestDurationAndUntilCombine(t *testing.T) {
+	v := upTo(t, 1, 2*time.Hour)
+	v.Limit.Until = at(time.Hour)
+	assert.Equal(t, at(time.Hour), Compute(in(1, 1, true, v)).ValidUntil, "until comes first")
+	v.Limit.Until = at(3 * time.Hour)
+	assert.Equal(t, at(2*time.Hour), Compute(in(1, 1, true, v)).ValidUntil, "the duration comes first")
+}
+
+// An "until" that passes while others are still to approve leaves the seat
+// to be asked again; it must not use the seat up and reject the request.
+func TestUntilPassingWhilePendingStaysPending(t *testing.T) {
+	for _, veto := range []bool{true, false} {
+		i := in(2, 2, veto, approve(t, 1, true, nil, at(time.Hour)))
+		i.Now = t0.Add(2 * time.Hour)
+		assert.Equal(t, Pending, Compute(i).Status)
+
+		i.Votes = append(i.Votes, approve(t, 2, true, nil, nil))
+		assert.Equal(t, Pending, Compute(i).Status, "the second approval alone isn't enough")
+
+		i.Votes[0] = approve(t, 1, true, nil, at(3*time.Hour))
+		r := Compute(i)
+		assert.Equal(t, Approved, r.Status)
+		assert.Equal(t, at(3*time.Hour), r.ValidUntil)
+	}
 }

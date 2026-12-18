@@ -503,6 +503,7 @@ type Notice struct {
 	Priority   string     `json:"priority,omitempty"`
 	Needed     string     `json:"needed,omitempty"` // "2 of 3"
 	Duration   string     `json:"duration,omitempty"`
+	Until      *time.Time `json:"until,omitempty"` // requested: not past this
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	ValidUntil *time.Time `json:"valid_until,omitempty"`
 	Status     string     `json:"status,omitempty"`
@@ -550,8 +551,11 @@ func noticeFor(r *Request, event string) Notice {
 	n := Notice{Event: event, RequestID: r.ID, Code: r.Code, Title: r.Title, Client: r.Client.Name,
 		Priority: r.Priority, Needed: fmt.Sprintf("%d of %d", r.Quorum, len(r.Seats)), ExpiresAt: r.ExpiresAt,
 		Summary: summarize(r.Justification)}
-	if r.Duration != nil && r.Duration.Requested > 0 {
-		n.Duration = time.Duration(r.Duration.Requested).String()
+	if r.Duration != nil {
+		n.Until = r.Duration.Until
+		if r.Duration.Requested > 0 {
+			n.Duration = time.Duration(r.Duration.Requested).String()
+		}
 	}
 	if r.Result != nil {
 		n.Status, n.ValidUntil = r.Result.Status, r.Result.ValidUntil
@@ -625,7 +629,7 @@ func (s *Store) planNotifications(ctx context.Context, tx *sql.Tx, ev Event) err
 	default:
 		return nil
 	}
-	r, err := loadRequest(ctx, tx, ev.RequestID)
+	r, err := loadRequest(ctx, tx, ev.RequestID, s.now())
 	if err != nil {
 		return err
 	}
@@ -721,7 +725,7 @@ func (s *Store) planNotifications(ctx context.Context, tx *sql.Tx, ev Event) err
 		}
 		if event == "resolved" {
 			for _, st := range r.Seats {
-				if st.Vote == nil && !seen[st.Assignee.ID] {
+				if (st.Vote == nil || st.Vote.Expired) && !seen[st.Assignee.ID] {
 					seen[st.Assignee.ID] = true
 					if err := to(st.Assignee.ID, NResolvedWithoutYou, nil); err != nil {
 						return err
@@ -795,7 +799,7 @@ func (s *Store) planGrantNotices(ctx context.Context, tx *sql.Tx, ev Event) erro
 	default:
 		return nil
 	}
-	r, err := loadRequest(ctx, tx, ev.RequestID)
+	r, err := loadRequest(ctx, tx, ev.RequestID, s.now())
 	if err != nil {
 		return err
 	}

@@ -178,16 +178,17 @@ request on stdout.
 | `--justification-file` | | Read the justification from a file, `-` for stdin. Overrides `--justification` |
 | `--question` | | The question (one-off) |
 | `--scope-file` | | One-off: scope schema `{"fields": [...]}`. Case: requested values `{"field": value}`. `-` for stdin |
-| `--duration` | | Requested duration, e.g. `4h` (Go syntax, ≤720h). For a case: ≤ the standing maximum |
-| `--duration-required` | off | Mark approvals as necessarily time-limited (one-off). Ignored without `--duration` |
+| `--duration` | | For up to this long, from when enough people approve, e.g. `4h` (Go syntax, ≤720h). For a case: ≤ the standing maximum |
+| `--until` | | Not past this time, whenever people approve: `18:00` (the next one) or `"2026-12-18 18:00"` in local time, or RFC 3339. Within 720h. Works with or without `--duration` |
+| `--duration-required` | off | Mark approvals as necessarily time-limited (one-off). Ignored without `--duration` or `--until` |
 | `--priority` | `normal` | `low`, `normal`, `high` |
-| `--expires` | | Expire the request if still pending after this long, e.g. `2h` (sets `expires_at`) |
+| `--expires` | 24h if `--quorum` > 1 | Expire the request if still pending after this long, e.g. `2h` (sets `expires_at`) |
 | `--idempotency-key` | | Same key from the same client returns the original request |
 | `--wait` | off | Long-poll until the first result or a terminal state; exit by the table above |
 | `--json` | off | Print the full request document |
 
 For a case (`--standing`), only `--justification`, `--justification-file`,
-`--scope-file`, `--duration`, `--priority`, `--expires`, `--idempotency-key`,
+`--scope-file`, `--duration`, `--until`, `--priority`, `--expires`, `--idempotency-key`,
 `--wait` and `--json` apply; panel, quorum, veto, title and question come from
 the standing request.
 
@@ -293,7 +294,7 @@ voted, high priority first: `<id>  <code>  <priority>  <title>  (from <client>)`
 ### vote
 
 ```
-approval vote <id> approve|reject [--scope-file F] [--set NAME=JSON ...] [--duration D] [--note TEXT]
+approval vote <id> approve|reject [--scope-file F] [--set NAME=JSON ...] [--duration D] [--until T] [--note TEXT]
 ```
 
 Casts or changes your seat's vote. The CLI reads the request and fills in
@@ -304,10 +305,11 @@ concurrent change gives `409 vote-conflict`.
 |---|---|
 | `--scope-file` | Narrowed values `{"field": value}`; omitted fields keep the requested value |
 | `--set` | Narrow one field, `name=JSON`: `role='"read"'`, `rows=100`, `hosts='["db-2"]'`. Applied after `--scope-file` |
-| `--duration` | Shorter than requested (or a limit on an open-ended request), e.g. `1h` |
+| `--duration` | For up to this long, from when enough people approve, e.g. `1h`. At most what was requested |
+| `--until` | Not past this time, as for [`ask`](#ask). Not later than what was requested |
 | `--note` | Shown to everyone on the request |
 
-A reject takes no scope or duration. Errors: `422 scope-widened`,
+A reject takes no scope, duration or until. Errors: `422 scope-widened`,
 `422 duration-too-long`, `401 step-up-required` (sign in again),
 `401 verified-vote-required` (vote on the web page), `403` (agent on a
 `fresh_auth` request, or overwriting a human's vote).
@@ -329,8 +331,8 @@ approval end <id> [--note TEXT]
 ```
 
 Ends your current approval on the request now (re-casts it with
-`valid_until` = now). Usually lapses the result; on a still-pending request it
-can reject it (`no-quorum`). Requires a current approve
+`until` = now). Usually lapses the result; on a still-pending request it
+takes your approval back, and you can vote again. Requires a current approve
 vote on your seat and an open request.
 
 ## Delegation
@@ -538,7 +540,8 @@ result, then waits for the grant. For an `ssh-ca` grant it writes
 |---|---|
 | `-s`, `--set` | `field=value`: sets as `a,b,c`, flags `true`/`false`, numbers, levels and text as-is |
 | `--scope-file` | Requested values as a JSON object (`--set` applied after) |
-| `-d`, `--duration` | How long (≤ the standing maximum) |
+| `-d`, `--duration` | For up to this long, from when it is approved (≤ the standing maximum) |
+| `--until` | Not past this time, as for [`ask`](#ask) |
 | `-j`, `--justification` | Why (Markdown) |
 | `--justification-file` | From a file, `-` for stdin |
 | `--key` | Public key file (default: `~/.ssh/approval_<standing>`, generated as ed25519 if missing). Sent only when the scope has a `public_key` field |

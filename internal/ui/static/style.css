@@ -218,3 +218,6 @@ nav.tabs a { text-decoration: none; color: var(--muted); padding: 0.3rem 0; }
 nav.tabs a[aria-current="page"] { color: var(--fg); border-bottom: 2px solid var(--accent); }
 .warnbox { border: 1px solid var(--warn); border-radius: 6px; padding: 0.5rem 0.75rem; }
 textarea.mono { font-family: var(--mono); font-size: 0.9em; width: 100%; }
+
+/* "Not past" keeps its field, zone and help on one line. */
+input[type="datetime-local"] { width: auto; }

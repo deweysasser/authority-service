@@ -19,6 +19,7 @@ type voteForm struct {
 	Fields   map[string][]string `json:"fields"`
 	Duration string              `json:"duration"`
 	Custom   string              `json:"custom"`
+	Until    string              `json:"until,omitempty"` // RFC 3339
 	Note     string              `json:"note"`
 	Rev      int                 `json:"rev"`
 	// Err is why a vote recorded after a sign-in failed (shown with the
@@ -26,10 +27,21 @@ type voteForm struct {
 	Err string `json:"err,omitempty"`
 }
 
+// untilInput is how a datetime-local field writes a time.
+const untilInput = "2006-01-02T15:04"
+
 func parseVoteForm(r *http.Request) voteForm {
 	f := voteForm{Choice: r.PostFormValue("choice"), Duration: r.PostFormValue("duration"),
 		Custom: strings.TrimSpace(r.PostFormValue("duration_custom")), Note: r.PostFormValue("note"),
 		Fields: map[string][]string{}}
+	// ui.js sends the time with its zone; without JavaScript the field is UTC.
+	f.Until = r.PostFormValue("until_utc")
+	if f.Until == "" {
+		f.Until = strings.TrimSpace(r.PostFormValue("until"))
+		if _, err := time.Parse(untilInput, f.Until); err == nil {
+			f.Until += ":00Z"
+		}
+	}
 	f.Rev, _ = strconv.Atoi(r.PostFormValue("rev"))
 	for k, v := range r.PostForm {
 		if name, ok := strings.CutPrefix(k, "f."); ok {
@@ -99,6 +111,13 @@ func (f voteForm) input(req store.Request, actorID string) (store.VoteInput, err
 			return in, errBadRequest("Duration must be like 90m, 4h or 2h30m.")
 		}
 		in.Duration = &dur
+	}
+	if f.Until != "" {
+		t, err := time.Parse(time.RFC3339, f.Until)
+		if err != nil {
+			return in, errBadRequest("\"Not past\" must be a date and time.")
+		}
+		in.Until = &t
 	}
 	return in, nil
 }
@@ -241,6 +260,7 @@ type requestPage struct {
 	Fields    []fieldView
 	Presets   []string
 	Requested string
+	Until     *time.Time // the form's "not past", if any
 	Form      *voteForm
 	StepUp    time.Duration // the sign-in age voting needs (0: none)
 	StaleAuth bool          // voting will ask for a fresh sign-in
@@ -278,6 +298,11 @@ func (u *UI) loadPage(r *http.Request, rc *reqCtx, form *voteForm) (*requestPage
 	pg.Presets = presets(req)
 	if req.Duration != nil && req.Duration.Requested > 0 {
 		pg.Requested = formatDuration(time.Duration(req.Duration.Requested))
+	}
+	if form != nil {
+		if t, err := time.Parse(time.RFC3339, form.Until); err == nil {
+			pg.Until = &t
+		}
 	}
 	if age := store.StepUpAge(&req, u.srv.MaxAuthAge()); age > 0 {
 		pg.StepUp = age

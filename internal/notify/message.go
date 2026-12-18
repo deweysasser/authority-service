@@ -131,7 +131,10 @@ func render(n store.Notice, publicURL string, includeSummary bool) Message {
 		facts = append(facts, "Needs "+n.Needed)
 	}
 	if n.Duration != "" {
-		facts = append(facts, "For "+n.Duration)
+		facts = append(facts, "For up to "+n.Duration)
+	}
+	if n.Until != nil {
+		facts = append(facts, "Not past "+n.Until.UTC().Format("2006-01-02 15:04Z"))
 	}
 	if n.ExpiresAt != nil && (n.Event == store.NAssigned || n.Event == store.NReminder || n.Event == store.NDelegated || n.Event == store.NEscalated) {
 		facts = append(facts, "Expires "+n.ExpiresAt.UTC().Format("2006-01-02 15:04Z"))

@@ -526,7 +526,7 @@ func TestStuckGrantFails(t *testing.T) {
 	assert.Equal(t, workflow.StateFailed, g.State)
 	assert.Contains(t, g.LastError, "retry limit")
 	assert.Nil(t, f.claim(t), "nothing was ever attempted: no cleanup revoke")
-	f.clk.Add(time.Hour)
+	f.clk.Add(30 * time.Minute)
 	require.NoError(t, f.s.RunGrantTimers(ctx))
 	assert.Equal(t, workflow.StateFailed, f.grant(t, r.ID).State, "and no false revoke alarm")
 
