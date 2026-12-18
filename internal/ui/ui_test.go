@@ -409,3 +409,41 @@ func TestVendoredHTMX(t *testing.T) {
 	sum := sha256.Sum256(b)
 	assert.Equal(t, htmxSHA256, hex.EncodeToString(sum[:]), "htmx %s", htmxVersion)
 }
+
+// TestVoteUntilForm: the "not past" field, as sent with and without ui.js.
+func TestVoteUntilForm(t *testing.T) {
+	e := newEnv(t, 0)
+	ctx := context.Background()
+	dana := e.browser()
+	e.signIn(dana)
+	require.NoError(t, e.st.AcceptClient(ctx, store.AdminCLI, "dana", "broker"))
+	until := time.Now().UTC().Add(90 * time.Minute).Truncate(time.Minute)
+
+	for name, fields := range map[string]url.Values{
+		"plain form is UTC": {"until": {until.Format(untilInput)}},
+		"ui.js sends the zone": {"until": {until.Add(5 * time.Hour).Format(untilInput)},
+			"until_utc": {until.Format("2006-01-02T15:04:05.000Z07:00")}},
+	} {
+		req := e.request("dana")
+		_, page, _ := e.get(dana, "/r/"+req.ID)
+		form := url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"}, "choice": {"approve"}, "f.hosts": {"db-1"},
+			"f.role": {"read"}, "duration": {"requested"}}
+		for k, v := range fields {
+			form[k] = v
+		}
+		code, page, _ := e.post(dana, "/r/"+req.ID+"/vote", form)
+		require.Equal(t, http.StatusOK, code, page)
+		got, err := e.st.Request(ctx, req.ID)
+		require.NoError(t, err)
+		assert.Equal(t, until, *got.Result.ValidUntil, name)
+	}
+
+	// A refused form comes back with its time.
+	req := e.request("dana")
+	_, page, _ := e.get(dana, "/r/"+req.ID)
+	code, page, _ := e.post(dana, "/r/"+req.ID+"/vote", url.Values{"csrf": {csrfOf(t, page)}, "rev": {"0"},
+		"choice": {"approve"}, "f.hosts": {"db-1"}, "f.role": {"read"}, "duration": {"9h"}, "until": {until.Format(untilInput)}})
+	assert.Equal(t, http.StatusUnprocessableEntity, code)
+	assert.Contains(t, page, `value="`+until.Format(untilInput)+`"`)
+	assert.Contains(t, page, `data-utc="`+until.Format(time.RFC3339)+`"`)
+}

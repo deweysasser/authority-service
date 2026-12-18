@@ -55,6 +55,11 @@ func ValuesScope(v scope.Values) json.RawMessage { b, _ := json.Marshal(v); retu
 // PublicKeyField is the scope field a requester's public key fills.
 const PublicKeyField = "public_key"
 
+// DefaultExpiry is how long a request that needs more than one approver
+// stays pending when its asker doesn't say: the first approval shouldn't
+// wait forever for the others.
+const DefaultExpiry = 24 * time.Hour
+
 // MaxCallbackLen bounds a callback URL.
 const MaxCallbackLen = 2048
 
@@ -90,6 +95,18 @@ func (nr *NewRequest) validateCommon(now time.Time) error {
 	}
 	if nr.ExpiresAt != nil && !nr.ExpiresAt.After(now) {
 		return invalid(`"expires_at" must be in the future`)
+	}
+	if nr.Duration != nil && nr.Duration.Until != nil {
+		u := nr.Duration.Until.Truncate(time.Millisecond).UTC()
+		if !u.After(now) {
+			return invalid(`"duration": until must be in the future`)
+		}
+		if u.Sub(now) > scope.MaxDuration {
+			return invalid(`"duration": until must be within %s`, scope.MaxDuration)
+		}
+		pol := *nr.Duration // the caller's copy stays as it was
+		pol.Until = &u
+		nr.Duration = &pol
 	}
 	if nr.FreshAuth != nil && *nr.FreshAuth <= 0 {
 		return invalid(`"fresh_auth" must be positive`)
@@ -213,6 +230,9 @@ func (nr *NewRequest) casePlan(st StandingRequest) (plan, error) {
 			}
 			pol.Requested = nr.Duration.Requested
 		}
+		if nr.Duration != nil {
+			pol.Until = nr.Duration.Until
+		}
 		p.duration = &pol
 	} else if nr.Duration != nil {
 		if err := nr.Duration.Validate(); err != nil {
@@ -314,6 +334,14 @@ func (s *Store) create(ctx context.Context, a asker, nr NewRequest, idemKey stri
 			p.clientID = a.clientID
 		}
 		p.requester = a.requester
+		if nr.ExpiresAt == nil && p.quorum > 1 {
+			t := now.Add(DefaultExpiry)
+			nr.ExpiresAt = &t
+		}
+		// Nobody can approve past the requested end, so don't wait past it.
+		if p.duration != nil && p.duration.Until != nil && (nr.ExpiresAt == nil || nr.ExpiresAt.After(*p.duration.Until)) {
+			nr.ExpiresAt = p.duration.Until
+		}
 
 		// Idempotency, keyed by client (and requester, for cases).
 		idem := sql.NullString{}

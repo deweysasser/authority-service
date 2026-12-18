@@ -340,7 +340,7 @@ func (s *Store) ClaimTask(ctx context.Context, executorID, version string, insta
 			t.Installed = json.RawMessage(installed.String)
 		}
 		if t.Kind != workflow.KindRevoke {
-			req, err := loadRequest(ctx, tx, t.RequestID)
+			req, err := loadRequest(ctx, tx, t.RequestID, s.now())
 			if err != nil {
 				return err
 			}
@@ -760,7 +760,7 @@ func (s *Store) Artifact(ctx context.Context, p Principal, requestID string) (st
 // lapses and the grant is revoked.
 func (s *Store) Relinquish(ctx context.Context, p Principal, requestID string) (Request, error) {
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		req, err := loadRequest(ctx, tx, requestID)
+		req, err := loadRequest(ctx, tx, requestID, s.now())
 		if err != nil {
 			return ErrNotFound
 		}
@@ -784,7 +784,7 @@ func (s *Store) Relinquish(ctx context.Context, p Principal, requestID string) (
 // RetryGrant re-queues a failed grant while its result is still valid.
 func (s *Store) RetryGrant(ctx context.Context, p Principal, isAdmin bool, requestID string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
-		req, err := loadRequest(ctx, tx, requestID)
+		req, err := loadRequest(ctx, tx, requestID, s.now())
 		if err != nil {
 			return ErrNotFound
 		}
@@ -927,7 +927,7 @@ func attachEvidence(ctx context.Context, tx *sql.Tx, t *workflow.Task, req *Requ
 	}
 	schema := req.Scope
 	t.Schema = &schema
-	rows, err := tx.QueryContext(ctx, `SELECT v.seat_no, v.vote_rev, v.scope, COALESCE(v.valid_until - v.at, 0), v.evidence
+	rows, err := tx.QueryContext(ctx, `SELECT v.seat_no, v.vote_rev, v.scope, COALESCE(v.duration_ms, 0), COALESCE(v.until, 0), v.evidence
 		FROM votes v WHERE v.request_id = ? AND v.approve = 1 AND v.evidence IS NOT NULL
 		  AND v.vote_rev = (SELECT max(w.vote_rev) FROM votes w WHERE w.request_id = v.request_id AND w.seat_no = v.seat_no)
 		ORDER BY v.seat_no`, req.ID)
@@ -939,7 +939,7 @@ func attachEvidence(ctx context.Context, tx *sql.Tx, t *workflow.Task, req *Requ
 	for rows.Next() {
 		var e workflow.Evidence
 		var sc string
-		if err := rows.Scan(&e.Seat, &e.VoteRev, &sc, &e.DurationMS, &e.Token); err != nil {
+		if err := rows.Scan(&e.Seat, &e.VoteRev, &sc, &e.DurationMS, &e.UntilMS, &e.Token); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(sc), &e.Scope); err != nil {

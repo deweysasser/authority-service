@@ -291,7 +291,7 @@ func TestVerifiedApproval(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, page)
 	assert.Equal(t, "/r/"+id, u.Path)
 	assert.Equal(t, "login", e.idp.LastAuthorize.Get("prompt"), "a fresh sign-in for the vote")
-	assert.True(t, strings.HasPrefix(e.idp.LastAuthorize.Get("nonce"), "ae2."), "nonce bound to the vote")
+	assert.True(t, strings.HasPrefix(e.idp.LastAuthorize.Get("nonce"), "ae3."), "nonce bound to the vote")
 	req, err := e.st.Request(ctx, id)
 	require.NoError(t, err)
 	require.NotNil(t, req.Result)

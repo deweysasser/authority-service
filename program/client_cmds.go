@@ -70,10 +70,11 @@ type AskCmd struct {
 	JustificationFile string   `type:"path" help:"Read the justification from a file (- for stdin)"`
 	Question          string   `help:"The question to answer"`
 	ScopeFile         string   `type:"path" help:"Scope schema JSON file ({\"fields\": [...]})"`
-	Duration          string   `help:"Requested duration, e.g. 4h"`
+	Duration          string   `help:"For up to this long, from when enough people approve, e.g. 4h"`
+	Until             string   `help:"Not past this time, whenever people approve: 18:00, \"2026-12-18 18:00\" (local time) or RFC 3339"`
 	DurationRequired  bool     `help:"Approvals must be time-limited"`
 	Priority          string   `enum:"low,normal,high" default:"normal" help:"Priority"`
-	Expires           string   `help:"Stop waiting for a result after this long, e.g. 2h"`
+	Expires           string   `help:"Stop waiting for a result after this long, e.g. 2h (default 24h with a quorum over 1)"`
 	IdempotencyKey    string   `help:"Repeat-safe key: the same key returns the original request"`
 	Wait              bool     `help:"Wait for the result and exit with its code"`
 	JSON              bool     `name:"json" help:"Print the full request document"`
@@ -105,12 +106,18 @@ func (c *AskCmd) Run(ctx context.Context) error {
 		}
 		nr.Scope = b
 	}
-	if c.Duration != "" {
-		d, err := time.ParseDuration(c.Duration)
-		if err != nil {
-			return fmt.Errorf("--duration: %w", err)
+	if c.Duration != "" || c.Until != "" {
+		nr.Duration = &scope.DurationPolicy{Required: c.DurationRequired}
+		if c.Duration != "" {
+			d, err := time.ParseDuration(c.Duration)
+			if err != nil {
+				return fmt.Errorf("--duration: %w", err)
+			}
+			nr.Duration.Requested = scope.Duration(d)
 		}
-		nr.Duration = &scope.DurationPolicy{Requested: scope.Duration(d), Required: c.DurationRequired}
+		if nr.Duration.Until, err = parseUntil(c.Until, time.Now()); err != nil {
+			return err
+		}
 	}
 	if c.Expires != "" {
 		d, err := time.ParseDuration(c.Expires)
@@ -142,6 +149,50 @@ func (c *AskCmd) Run(ctx context.Context) error {
 		exitFunc(code)
 	}
 	return nil
+}
+
+// parseUntil reads an --until flag: RFC 3339, a local date and time, or a
+// local time of day (its next occurrence). Empty is nil.
+func parseUntil(s string, now time.Time) (*time.Time, error) {
+	if s == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return &t, nil
+	}
+	for _, f := range []string{"2006-01-02 15:04", "2006-01-02T15:04"} {
+		if t, err := time.ParseInLocation(f, s, now.Location()); err == nil {
+			return &t, nil
+		}
+	}
+	if c, err := time.Parse("15:04", s); err == nil {
+		t := time.Date(now.Year(), now.Month(), now.Day(), c.Hour(), c.Minute(), 0, 0, now.Location())
+		if !t.After(now) {
+			t = time.Date(now.Year(), now.Month(), now.Day()+1, c.Hour(), c.Minute(), 0, 0, now.Location())
+		}
+		return &t, nil
+	}
+	return nil, fmt.Errorf("--until %q: want 18:00, \"2026-12-18 18:00\" or RFC 3339", s)
+}
+
+// limitText says how long an approval lasts.
+func limitText(v *store.VoteDoc) string {
+	switch {
+	case v.Choice != "approve":
+		return ""
+	case v.Expired:
+		return ", ended"
+	case v.ValidUntil != nil:
+		return " until " + v.ValidUntil.Format(time.RFC3339)
+	}
+	out := ""
+	if v.Duration != nil {
+		out = fmt.Sprintf(" for up to %s once enough approve", time.Duration(*v.Duration))
+	}
+	if v.Until != nil {
+		out += ", not past " + v.Until.Format(time.RFC3339)
+	}
+	return out
 }
 
 // waitResult long-polls until the revision exceeds after or the request ends.
@@ -195,7 +246,7 @@ func printDoc(d client.Doc, asJSON bool) error {
 	for _, st := range d.Seats {
 		v := "not voted"
 		if st.Vote != nil {
-			v = fmt.Sprintf("%s by %s", st.Vote.Choice, st.Vote.By.Name)
+			v = fmt.Sprintf("%s by %s%s", st.Vote.Choice, st.Vote.By.Name, limitText(st.Vote))
 			if st.Vote.Note != "" {
 				v += fmt.Sprintf(" (%q)", st.Vote.Note)
 			}
@@ -366,7 +417,8 @@ type VoteCmd struct {
 	Choice    string   `arg:"" enum:"approve,reject" help:"approve or reject"`
 	ScopeFile string   `type:"path" help:"Narrowed scope values JSON ({\"field\": value, ...}); omitted fields keep the requested value"`
 	Set       []string `help:"Narrow one field: name=JSON (e.g. role=\"read\" or hosts=[\"db-2\"])"`
-	Duration  string   `help:"Shorter duration than requested, e.g. 1h"`
+	Duration  string   `help:"For up to this long, from when enough people approve, e.g. 1h (at most what was requested)"`
+	Until     string   `help:"Not past this time: 18:00, \"2026-12-18 18:00\" (local time) or RFC 3339"`
 	Note      string   `help:"Note shown to everyone on the request"`
 }
 
@@ -382,6 +434,9 @@ func (c *VoteCmd) Run(ctx context.Context) error {
 		return err
 	}
 	body := server.VoteBody{Choice: c.Choice, Duration: c.Duration, Note: c.Note, ExpectedVoteRev: rev}
+	if body.Until, err = parseUntil(c.Until, time.Now()); err != nil {
+		return err
+	}
 	b, err := readFileOrEmpty(c.ScopeFile)
 	if err != nil {
 		return err

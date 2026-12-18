@@ -110,6 +110,21 @@ func TestEndToEnd(t *testing.T) {
 		assert.Contains(t, out, "[lapsed]")
 	})
 
+	t.Run("two approvers and an until", func(t *testing.T) {
+		btok := tokenRE.FindStringSubmatch(must(t, "admin", "--data", data, "issue-token", "--actor", "bob"))[1]
+		until := time.Now().UTC().Add(45 * time.Minute).Truncate(time.Second)
+		_, errOut, err := cli(t, "ask", "--server", base, "--token", ctok, "--to", "alice,bob", "--quorum", "2",
+			"--title", "rotate keys", "--until", until.Format(time.RFC3339), "--duration-required")
+		require.NoError(t, err, errOut)
+		id := regexp.MustCompile(`request (\S+)`).FindStringSubmatch(errOut)[1]
+		out := must(t, "vote", "--server", base, "--token", atok, id, "approve", "--duration", "30m")
+		assert.Contains(t, out, "approve by alice for up to 30m0s once enough approve, not past "+until.Format(time.RFC3339))
+		out = must(t, "vote", "--server", base, "--token", btok, id, "approve", "--duration", "2h")
+		assert.Contains(t, out, "[approved]")
+		assert.Regexp(t, `approve by alice until \d{4}-`, out)
+		assert.Contains(t, out, "approve by bob until "+until.Format(time.RFC3339))
+	})
+
 	t.Run("ask --wait exits with the result", func(t *testing.T) {
 		code := -1
 		exitFunc = func(c int) { code = c }

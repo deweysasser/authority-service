@@ -65,6 +65,28 @@
   document.addEventListener("htmx:afterSwap", all);
   setInterval(function () { document.querySelectorAll("time.countdown").forEach(left); }, 1000);
 
+  // "Not past" fields: UTC without JavaScript; here the viewer's local time,
+  // sent with its zone in until_utc.
+  function stamp(d) {
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll('input[type="datetime-local"][name="until"]').forEach(function (el) {
+      var zone = el.parentNode.querySelector(".until-zone");
+      if (zone) zone.textContent = "(your time)";
+      var d = new Date(el.getAttribute("data-utc") || "");
+      if (!isNaN(d)) el.value = stamp(d);
+      var utc = document.createElement("input");
+      utc.type = "hidden";
+      utc.name = "until_utc";
+      el.form.appendChild(utc);
+      el.form.addEventListener("submit", function () {
+        var v = new Date(el.value);
+        utc.value = isNaN(v) ? "" : v.toISOString();
+      });
+    });
+  });
+
   // Copy buttons: <button class="copy" data-copy="text">.
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest ? ev.target.closest("button.copy") : null;

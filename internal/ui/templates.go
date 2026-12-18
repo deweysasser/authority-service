@@ -55,6 +55,7 @@ func (u *UI) funcs() template.FuncMap {
 		"join":  strings.Join,
 		"add":   func(a, b int) int { return a + b },
 		"list":  func(s ...string) []string { return s },
+		"input": func(t time.Time) string { return t.UTC().Format(untilInput) },
 		"durOf": func(d scope.Duration) time.Duration { return time.Duration(d) },
 	}
 }

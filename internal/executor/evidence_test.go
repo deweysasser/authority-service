@@ -70,7 +70,6 @@ func TestVerifyEvidence(t *testing.T) {
 		"no auth_time":          vote(idp, "fay", 2, granted, func(c map[string]any) { delete(c, "auth_time") }),
 		"other nonce":           vote(idp, "fay", 2, granted, func(c map[string]any) { c["nonce"] = "ae1.x" }),
 		"other audience":        vote(idp, "fay", 2, granted, func(c map[string]any) { c["aud"] = "someone-else" }),
-		"too short":             vote(idp, "fay", 2, granted, func(c map[string]any) { c["iat"] = now.Add(-2 * time.Hour).Unix() }),
 	} {
 		err := check(vote(idp, "dana", 1, granted, nil), ev)
 		assert.True(t, workflow.IsPermanent(err), "%s: %v", name, err)
@@ -109,6 +108,33 @@ func TestVerifyEvidence(t *testing.T) {
 	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "requester identity is bound")
 	tt.Requester.Subject = ""
 	assert.Error(t, verifyEvidence(ctx, v, cfg, tt), "no requester identity")
+
+	// Limits. at signs an approval given at iat for a duration (0: none)
+	// and an until (nil: none).
+	at := func(sub string, seat int, iat time.Time, d time.Duration, end *time.Time) workflow.Evidence {
+		e := workflow.Evidence{Seat: seat, VoteRev: 1, Scope: granted, DurationMS: d.Milliseconds()}
+		if end != nil {
+			e.UntilMS = end.UnixMilli()
+		}
+		b := workflow.Binding{Instance: "root-ssh", RequestID: "r1", Requester: "erin", ReqIssuer: idp.URL,
+			ReqSubject: "erin-sub", Schema: schema, Seat: seat, VoteRev: 1, Scope: granted, DurationMS: e.DurationMS, UntilMS: e.UntilMS}
+		e.Token = idp.Sign(map[string]any{"iss": idp.URL, "aud": idp.ClientID, "sub": sub, "iat": iat.Unix(),
+			"exp": iat.Add(time.Minute).Unix(), "auth_time": iat.Unix(), "nonce": b.Nonce(), "groups": []string{"sre"}})
+		return e
+	}
+	early, soon := now.Add(-5*time.Hour), now.Add(30*time.Minute)
+	assert.NoError(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, now, time.Hour, nil)),
+		"an early approval's duration counts from the last one")
+	assert.NoError(t, check(at("dana", 1, early, 0, &until), at("fay", 2, now, time.Hour, &until)), "until alone is a limit")
+	assert.Error(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, early, time.Hour, nil)),
+		"nobody approved late enough to start the clock now")
+	assert.Error(t, check(at("dana", 1, now, time.Hour, &soon), at("fay", 2, now, time.Hour, nil)), "past dana's until")
+	assert.Error(t, check(at("dana", 1, now, 0, nil), at("fay", 2, now, time.Hour, nil)), "no time limit at all")
+	assert.Error(t, check(at("dana", 1, early, time.Hour, nil), at("fay", 2, early, time.Hour, nil),
+		at("gus", 3, now, time.Minute, nil)), "an approval that doesn't count can't move the clock")
+	moved := at("fay", 2, now, time.Hour, &soon)
+	moved.UntilMS = until.UnixMilli()
+	assert.Error(t, check(at("dana", 1, now, time.Hour, nil), moved), "until is signed")
 
 	// The task may be narrower than the votes.
 	tt = task

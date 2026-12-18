@@ -21,6 +21,7 @@
     {{range $d.Presets}}<label class="check"><input type="radio" name="duration" value="{{.}}"> <span>{{.}}</span></label>{{end}}
     <label class="check"><input type="radio" name="duration" value="custom"> <span>other</span></label> <input name="duration_custom" size="8" placeholder="90m" aria-label="Custom duration">
   </fieldset>{{end}}
+  <label>{{(help "until").Label}} <input type="datetime-local" name="until" autocomplete="off"{{with $d.Until}} value="{{input .}}" data-utc="{{iso .}}"{{end}}> <span class="until-zone muted">(UTC)</span> <span class="muted">optional: the access ends then at the latest, whenever it is approved</span></label>
   <label>Why <textarea name="justification" rows="4" required maxlength="8000" placeholder="Ticket, incident, what you'll do (markdown)">{{$d.Justification}}</textarea></label>
   <div class="actions"><button type="submit">Ask</button></div>
 </form>

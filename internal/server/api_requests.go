@@ -207,14 +207,16 @@ func (s *Server) reply(w http.ResponseWriter, r *http.Request, req store.Request
 type VoteBody struct {
 	Choice          string       `json:"choice"` // approve | reject
 	Scope           scope.Values `json:"scope,omitempty"`
-	Duration        string       `json:"duration,omitempty"` // "1h"; "0" ends an approval now
+	Duration        string       `json:"duration,omitempty"` // "1h", from when enough approve; "0" ends an approval now
+	Until           *time.Time   `json:"until,omitempty"`    // not past this
 	Note            string       `json:"note,omitempty"`
 	ExpectedVoteRev int          `json:"expected_vote_rev"`
 }
 
 // VoteInput converts a vote body into store input.
 func VoteInput(reqID, actorID string, b VoteBody) (store.VoteInput, error) {
-	in := store.VoteInput{RequestID: reqID, ActorID: actorID, Scope: b.Scope, Note: b.Note, ExpectedRev: b.ExpectedVoteRev}
+	in := store.VoteInput{RequestID: reqID, ActorID: actorID, Scope: b.Scope, Until: b.Until, Note: b.Note,
+		ExpectedRev: b.ExpectedVoteRev}
 	switch b.Choice {
 	case "approve":
 		in.Approve = true
@@ -228,6 +230,9 @@ func VoteInput(reqID, actorID string, b VoteBody) (store.VoteInput, error) {
 			return in, errors.New("duration must be a duration such as 1h")
 		}
 		if d == 0 {
+			if b.Until != nil {
+				return in, errors.New(`duration "0" ends the approval now and takes no until`)
+			}
 			in.EndNow = true
 		} else {
 			in.Duration = &d
