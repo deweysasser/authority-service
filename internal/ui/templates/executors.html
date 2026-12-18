@@ -1,0 +1,37 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Executors</h1>
+{{template "notice" $d}}
+{{if $d.Alarms}}
+<section class="card"><h2>Grants needing attention</h2>
+<table class="data"><thead><tr><th>Request</th><th>Workflow</th><th>State</th><th>Last error</th><th>Since</th></tr></thead><tbody>
+{{range $d.Alarms}}<tr><td><a href="/r/{{.RequestID}}">{{.Title}}</a></td><td><code>{{.Instance}}</code></td><td>{{template "status" .State}}</td>
+<td class="small">{{.LastError}}</td><td>{{ago .Updated}}</td></tr>{{end}}
+</tbody></table></section>
+{{end}}
+<section class="card"><h2>Executors</h2>
+<p class="muted">An executor runs workflows near what they protect and holds their secrets. It leases tasks only for the groups you give it.</p>
+{{if $d.Executors}}<div class="scroll"><table class="data"><thead><tr><th>Name</th><th>State</th><th>Groups</th><th>Version</th><th>Last seen</th><th></th></tr></thead><tbody>
+{{range $d.Executors}}<tr>
+  <td><strong>{{.Name}}</strong>{{with .Description}}<div class="small muted">{{.}}</div>{{end}}</td>
+  <td>{{template "status" .State}}</td><td>{{join .Groups ", "}}</td><td>{{.Version}}</td>
+  <td>{{with .LastSeen}}{{ago .}}{{else}}<span class="muted">never</span>{{end}}</td>
+  <td class="row-actions">
+    <form method="post" action="/executors/{{.ID}}" class="inline">{{template "csrf" $.CSRF}}
+      <input name="groups" value="{{join .Groups ","}}" size="14" aria-label="Groups" placeholder="groups">
+      {{if eq .State "pending"}}<button class="small" name="verb" value="approve">approve</button><button class="small danger" name="verb" value="reject">reject</button>
+      {{else}}<button class="small" name="verb" value="groups">set groups</button>
+        {{if eq .State "active"}}<button class="small danger" name="verb" value="suspend">suspend</button>{{end}}
+        {{if eq .State "suspended"}}<button class="small" name="verb" value="resume">resume</button>{{end}}{{end}}
+    </form></td></tr>{{end}}
+</tbody></table></div>
+{{else}}<p class="muted">None registered. On the executor's host: <code>approval executor register --server … --name zone-a</code></p>{{end}}
+</section>
+<section class="card"><h2>Workflows</h2>
+{{if $d.Instances}}<table class="data"><thead><tr><th>Name</th><th>Type</th><th>Group</th><th>Expiry</th><th>Early end</th><th>Longest</th><th>Approvals</th></tr></thead><tbody>
+{{range $d.Instances}}<tr><td><code>{{.Name}}</code></td><td>{{.Type}}</td><td>{{.Group}}</td>
+<td>{{if .Caps.NativeExpiry}}native{{else}}executor and server only{{end}}</td><td>{{.Caps.EarlyEnd}}</td>
+<td>{{if .Limits.MaxDuration}}{{dur (durOf .Limits.MaxDuration)}}{{end}}</td><td>{{if .Limits.Evidence}}verified ({{.Limits.Evidence}}){{else}}as recorded{{end}}</td></tr>{{end}}
+</tbody></table>
+{{else}}<p class="muted">None. <code>approval workflows put prod-ssh --type ssh-ca --group prod --max-duration 8h</code></p>{{end}}
+</section>
+{{end}}

@@ -1,0 +1,11 @@
+{{define "content"}}{{$d := .Data}}
+<header class="row title"><h1>Standing requests</h1><a class="button secondary" href="/standing-requests/new">New</a></header>
+{{template "notice" $d}}
+{{if $d.List}}
+<table class="data"><thead><tr><th>Key</th><th>Title</th><th>Panel</th><th>Client</th><th></th></tr></thead><tbody>
+{{range $d.List}}<tr><td><a href="/standing-requests/{{.Key}}"><code>{{.Key}}</code></a>{{if .Archived}} <span class="badge state-closed">archived</span>{{end}}</td>
+<td>{{.Title}}</td><td>{{.Quorum}} of {{len .Panel}}: {{range $i, $p := .Panel}}{{if $i}}, {{end}}{{$p.Name}}{{end}}</td><td>{{.Client.Name}}</td>
+<td>{{if and .Requesters (not .Archived)}}<a href="/s/{{.Key}}/new">Request</a>{{end}}</td></tr>{{end}}
+</tbody></table>
+{{else}}<p class="muted">None you can see.</p>{{end}}
+{{end}}

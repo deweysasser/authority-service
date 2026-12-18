@@ -1,0 +1,54 @@
+{{define "layout" -}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false,"historyEnabled":false,"selfRequestsOnly":true}'>
+<title>{{.Title}} · approval</title>
+<link rel="stylesheet" href="{{.CSS}}">
+<script src="{{.HTMX}}" defer></script>
+<script src="{{.JS}}" defer></script>
+</head>
+<body{{if .CSRF}} hx-headers='{"X-CSRF-Token":"{{.CSRF}}"}'{{end}}>
+<header class="top">
+  <a class="brand" href="/inbox">approval</a>
+  {{- if .User}}
+  <nav aria-label="Main">
+    <a href="/inbox"{{if or (eq .Active "inbox") (eq .Active "request")}} aria-current="page"{{end}}>Inbox</a>
+    <a href="/standing-requests"{{if or (eq .Active "standing") (eq .Active "standing_detail") (eq .Active "standing_new") (eq .Active "case")}} aria-current="page"{{end}}>Standing</a>
+    <a href="/my/delegations"{{if eq .Active "delegations"}} aria-current="page"{{end}}>Delegations</a>
+    <a href="/clients"{{if eq .Active "clients"}} aria-current="page"{{end}}>Clients</a>
+    <a href="/notifications"{{if eq .Active "notifications"}} aria-current="page"{{end}}>Notifications</a>
+    {{- if .Nav.ActorAdmin}}<a href="/actors"{{if eq .Active "actors"}} aria-current="page"{{end}}>Actors</a>{{end}}
+    {{- if .Nav.Admin}}<a href="/executors"{{if eq .Active "executors"}} aria-current="page"{{end}}>Executors</a>{{end}}
+    {{- if .Nav.ViewAll}}<a href="/dashboard"{{if eq .Active "dashboard"}} aria-current="page"{{end}}>Dashboard</a><a href="/audit"{{if eq .Active "audit"}} aria-current="page"{{end}}>Audit</a>{{end}}
+  </nav>
+  <div class="who">
+    <span>{{.User}}</span>
+    <form method="post" action="/auth/logout" class="inline">
+      {{template "csrf" .CSRF}}
+      <button type="submit" class="link">Sign out</button>
+    </form>
+  </div>
+  {{- end}}
+</header>
+<main>
+{{template "content" .}}
+</main>
+</body>
+</html>
+{{- end}}
+
+{{define "notice"}}{{with .Notice}}<p class="notice" role="status">{{.}}</p>{{end}}{{with .Error}}<p class="notice error" role="alert">{{.}}</p>{{end}}{{end}}
+
+{{define "csrf"}}<input type="hidden" name="csrf" value="{{.}}">{{end}}
+
+{{/* help is the ⓘ button and its popover; the argument is (help "key"). */}}
+{{define "help"}}<button type="button" class="colhelp" aria-label="About {{.Label}}" aria-describedby="{{.ID}}" aria-controls="{{.ID}}" aria-expanded="false">ⓘ</button><span class="colhelp-text" id="{{.ID}}" role="tooltip" hidden>{{.Help}}</span>{{end}}
+{{define "dt"}}<dt title="{{.Help}}">{{.Label}}{{template "help" .}}</dt>{{end}}
+
+{{define "ref"}}{{if .}}{{.Name}}{{if eq .Kind "agent"}} <span class="badge">agent</span>{{end}}{{else}}—{{end}}{{end}}
+{{define "status"}}<span class="badge state-{{.}}">{{.}}</span>{{end}}
+{{define "time"}}<time class="local" datetime="{{iso .}}">{{when .}}</time>{{end}}

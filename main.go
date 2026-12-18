@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/deweysasser/approval-service/program"
+	"github.com/deweysasser/authority-service/program"
 	"github.com/rs/zerolog/log"
 )
 

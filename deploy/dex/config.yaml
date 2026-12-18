@@ -1,0 +1,44 @@
+# Dex: development OIDC provider for the approval stack.
+# Static users, all with password "password":
+#   admin@example.com  (becomes admin via APPROVAL_BOOTSTRAP_ADMIN)
+#   alice@example.com, bob@example.com  (pending until an admin approves)
+# Dex marks password-DB emails as verified, which --bootstrap-admin and
+# email-channel auto-verification rely on. preferred_username (the
+# `username` below) becomes the actor name: admin, alice, bob.
+
+issuer: http://localhost:5556/dex
+
+storage:
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+
+oauth2:
+  skipApprovalScreen: true
+
+enablePasswordDB: true
+
+staticClients:
+  - id: approval
+    name: Approval service
+    # Set by the compose entrypoint from deploy/secrets/oidc_client_secret.
+    secretEnv: DEX_APPROVAL_CLIENT_SECRET
+    redirectURIs:
+      - http://localhost:8080/auth/callback
+
+# bcrypt of "password" (cost 10). Regenerate with:
+#   htpasswd -bnBC 10 "" 'new-password' | tr -d ':\n'
+staticPasswords:
+  - email: admin@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: admin
+    userID: 08a8684b-db88-4b73-90a9-3cd1661f5466
+  - email: alice@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: alice
+    userID: 41331323-6f44-45e6-b3b9-2c4b60c02be5
+  - email: bob@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: bob
+    userID: 7b7e8a3c-2f4e-4c3a-9d55-0c1f2e9a6b11

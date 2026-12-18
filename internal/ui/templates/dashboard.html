@@ -1,0 +1,13 @@
+{{define "content"}}{{$s := .Data.S}}
+<h1>Dashboard</h1>
+<div class="tiles">
+  <div class="tile"><span class="tile-label">Pending</span><span class="big">{{index $s.PendingByPriority "high"}} / {{index $s.PendingByPriority "normal"}} / {{index $s.PendingByPriority "low"}}</span><small>high / normal / low</small></div>
+  <div class="tile"><span class="tile-label">Oldest pending</span><span class="big">{{.Data.Oldest}}</span></div>
+  <div class="tile"><span class="tile-label">Open</span><span class="big">{{$s.Open}}</span><small>resolved, not closed</small></div>
+  <div class="tile"><span class="tile-label">Last 24h</span><span class="big">{{index $s.Resolved24h "approved"}} / {{index $s.Resolved24h "rejected"}}</span><small>approved / rejected</small></div>
+  {{with $s.Extra}}{{range $k, $v := .}}<div class="tile"><span class="tile-label">{{$k}}</span><span class="big">{{$v}}</span></div>{{end}}{{end}}
+</div>
+<section class="card"><h2>Actors</h2><table class="data"><thead><tr><th>Kind</th><th>State</th><th class="n">Count</th></tr></thead><tbody>
+{{range $k, $m := $s.Actors}}{{range $st, $n := $m}}<tr><td>{{$k}}</td><td>{{template "status" $st}}</td><td class="n">{{$n}}</td></tr>{{end}}{{end}}
+</tbody></table></section>
+{{end}}

@@ -1,0 +1,12 @@
+# VictoriaMetrics scrape configuration (Prometheus format).
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: approval
+    static_configs:
+      # The server shares dex's network namespace (see docker-compose.yml),
+      # so its metrics listener is reached through the dex service name.
+      - targets: ["dex:9090"]
+        labels:
+          service: approval

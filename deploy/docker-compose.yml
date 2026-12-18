@@ -1,0 +1,190 @@
+# Development stack: approval server + Dex (OIDC) + Mailpit (SMTP sink),
+# with VictoriaMetrics (metrics), VictoriaLogs + Vector (logs) and vmalert
+# (alerts). signal-cli is optional (profile "signal").
+#
+# THIS IS AN EXAMPLE, NOT A PRODUCTION CONFIGURATION. Plain HTTP, a static
+# password IdP, an SMTP sink, no auth on the observability services. See
+# deploy/README.md.
+#
+#   (generate deploy/secrets/* first: deploy/secrets/README.md)
+#   docker compose -f deploy/docker-compose.yml up -d --build
+#   docker compose -f deploy/docker-compose.yml --profile signal up -d   # + signal-cli
+#
+# Networking: the OIDC issuer URL must be the same for the browser and the
+# server. The issuer is http://localhost:5556/dex and `approval` shares
+# dex's network namespace (network_mode: service:dex), so localhost:5556 is
+# Dex from both the host and the server. Consequences: the server's port is
+# published on the `dex` service, other containers reach the server as
+# dex:8080 / dex:9090, and recreating dex requires recreating approval.
+# Alternative: issuer http://dex:5556/dex, "127.0.0.1 dex" in the host's
+# /etc/hosts, and no network_mode.
+
+name: approval
+
+x-logging-label: &shipped
+  approval.logs: "true"
+
+services:
+  # The image runs as uid 1000; a fresh named volume is root-owned.
+  data-init:
+    image: busybox:1.37
+    command: ["chown", "1000:1000", "/data"]
+    volumes:
+      - approval-data:/data
+    restart: "no"
+
+  approval:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        PROGRAM: approval-service
+        GO_VERSION: "1.26.0"
+    image: approval-service:dev
+    # The repo Dockerfile leaves ENTRYPOINT empty (`make image` patches it).
+    entrypoint: ["/approval-service"]
+    command: ["server"]
+    network_mode: service:dex
+    depends_on:
+      data-init:
+        condition: service_completed_successfully
+      dex:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      APPROVAL_DATA: /data
+      APPROVAL_LISTEN: 0.0.0.0:8080
+      APPROVAL_PUBLIC_URL: http://localhost:8080
+      # Not published; scraped over the compose network as dex:9090.
+      APPROVAL_METRICS_LISTEN: 0.0.0.0:9090
+      APPROVAL_OIDC_ISSUER: http://localhost:5556/dex
+      APPROVAL_OIDC_CLIENT_ID: approval
+      APPROVAL_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      APPROVAL_BOOTSTRAP_ADMIN: admin@example.com
+      APPROVAL_SECRET_KEY_FILE: /run/secrets/secret_key
+      # Mailpit offers no STARTTLS; insecure=1 permits plaintext SMTP.
+      # Never use it against a real relay.
+      APPROVAL_SMTP_URL: smtp://mailpit:1025?insecure=1
+      APPROVAL_SMTP_FROM: approval@example.com
+      # Empty unless set in the shell / .env. With the "signal" profile:
+      #   APPROVAL_SIGNAL_RPC=http://signal-cli:3000/api/v1/rpc
+      #   APPROVAL_SIGNAL_ACCOUNT=+15550000000
+      APPROVAL_SIGNAL_RPC: ${APPROVAL_SIGNAL_RPC:-}
+      APPROVAL_SIGNAL_ACCOUNT: ${APPROVAL_SIGNAL_ACCOUNT:-}
+    secrets:
+      - oidc_client_secret
+      - secret_key
+    volumes:
+      - approval-data:/data
+    labels: *shipped
+    restart: unless-stopped
+
+  dex:
+    image: ghcr.io/dexidp/dex:v2.43.1
+    # Dex takes the client secret from an env var (secretEnv in config.yaml);
+    # load it from the same file the server reads.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'DEX_APPROVAL_CLIENT_SECRET="$$(cat /run/secrets/oidc_client_secret)" exec dex serve /etc/dex/config.yaml'
+    secrets:
+      - oidc_client_secret
+    volumes:
+      - ./dex/config.yaml:/etc/dex/config.yaml:ro
+    ports:
+      # Loopback only. Put a TLS-terminating proxy in front for anything else.
+      - "127.0.0.1:5556:5556" # Dex (OIDC issuer)
+      - "127.0.0.1:8080:8080" # approval UI and API (shared network namespace)
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5556/dex/.well-known/openid-configuration"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  mailpit:
+    image: axllent/mailpit:v1.28
+    ports:
+      - "127.0.0.1:8025:8025" # web UI; SMTP (1025) stays internal
+    restart: unless-stopped
+
+  # signal-cli JSON-RPC over HTTP (`daemon --http`); endpoint /api/v1/rpc.
+  # Register or link an account first (deploy/README.md). Not
+  # bbernhard/signal-cli-rest-api: that is a REST wrapper, not this API.
+  signal-cli:
+    image: registry.gitlab.com/packaging/signal-cli/signal-cli-native:latest
+    profiles: ["signal"]
+    command: ["daemon", "--http", "0.0.0.0:3000"]
+    volumes:
+      - signal-data:/var/lib/signal-cli
+    tmpfs:
+      - /tmp:exec
+    restart: unless-stopped
+
+  victoria-metrics:
+    image: victoriametrics/victoria-metrics:v1.156.0
+    command:
+      - -storageDataPath=/storage
+      - -retentionPeriod=90d
+      - -promscrape.config=/etc/victoria/scrape.yml
+    volumes:
+      - ./scrape.yml:/etc/victoria/scrape.yml:ro
+      - vm-data:/storage
+    ports:
+      - "127.0.0.1:8428:8428"
+    restart: unless-stopped
+
+  victoria-logs:
+    image: victoriametrics/victoria-logs:v1.54.0
+    command:
+      - -storageDataPath=/vlogs
+      - -retentionPeriod=30d
+    volumes:
+      - vl-data:/vlogs
+    ports:
+      - "127.0.0.1:9428:9428"
+    restart: unless-stopped
+
+  # Ships the JSONL logs of containers labelled approval.logs=true to
+  # VictoriaLogs. See vector.yaml.
+  vector:
+    image: timberio/vector:0.61.0-alpine
+    command: ["--config", "/etc/vector/vector.yaml"]
+    depends_on:
+      - victoria-logs
+    volumes:
+      - ./vector.yaml:/etc/vector/vector.yaml:ro
+      # Read-only Docker API access still exposes all container logs and
+      # metadata. Acceptable for an example.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    restart: unless-stopped
+
+  vmalert:
+    image: victoriametrics/vmalert:v1.156.0
+    command:
+      - -rule=/etc/vmalert/alerts.yml
+      - -datasource.url=http://victoria-metrics:8428
+      # Evaluate and expose alert state (http://127.0.0.1:8880) without
+      # delivering notifications. Replace with -notifier.url=<alertmanager>.
+      - -notifier.blackhole
+      - -remoteWrite.url=http://victoria-metrics:8428
+      - -external.url=http://127.0.0.1:8880
+    depends_on:
+      - victoria-metrics
+    volumes:
+      - ./alerts.yml:/etc/vmalert/alerts.yml:ro
+    ports:
+      - "127.0.0.1:8880:8880"
+    restart: unless-stopped
+
+secrets:
+  oidc_client_secret:
+    file: ./secrets/oidc_client_secret
+  secret_key:
+    file: ./secrets/secret.key
+
+volumes:
+  approval-data:
+  signal-data:
+  vm-data:
+  vl-data:

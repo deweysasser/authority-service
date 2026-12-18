@@ -1,0 +1,14 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Audit</h1>
+<form method="get" action="/audit" class="row">
+  <label>Action prefix <input name="action" value="{{$d.Action}}" placeholder="request."></label>
+  <label>Target id <input name="target" value="{{$d.Target}}"></label>
+  <button type="submit" class="button secondary">Filter</button>
+</form>
+<div class="scroll"><table class="data"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
+{{range $d.List}}<tr><td>{{template "time" .At}}</td><td>{{.ActorKind}} <code>{{short .ActorID}}</code></td><td><code>{{.Action}}</code></td>
+<td>{{.TargetKind}} {{if eq .TargetKind "request"}}<a href="/r/{{.TargetID}}"><code>{{short .TargetID}}</code></a>{{else}}<code>{{short .TargetID}}</code>{{end}}</td>
+<td class="small"><code class="wrap">{{printf "%v" .Detail}}</code></td></tr>{{end}}
+</tbody></table></div>
+{{if $d.Next}}<p><a href="/audit?action={{$d.Action}}&amp;target={{$d.Target}}&amp;before={{$d.Next}}">Older</a></p>{{end}}
+{{end}}

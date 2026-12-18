@@ -1,0 +1,7 @@
+{{define "content"}}
+<div class="card narrow">
+  <h1>{{if eq .Data.Status 404}}Not found{{else if eq .Data.Status 403}}Not allowed{{else}}Something's wrong{{end}}</h1>
+  <p>{{.Data.Message}}</p>
+  <p><a href="/inbox">Back to your inbox</a></p>
+</div>
+{{end}}

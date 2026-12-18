@@ -1,0 +1,56 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Notifications</h1>
+{{template "notice" $d}}
+{{with $d.Secret}}<div class="card warnbox"><p><strong>Webhook signing secret</strong> — shown once. Verify <code>X-Approval-Signature</code> (HMAC-SHA256 over <code>timestamp.body</code>) with it.</p><code class="token">{{.}}</code></div>{{end}}
+<p class="muted">Every notification is a summary and a link to the request; you decide on the page. The web inbox is always on.</p>
+{{range $d.Channels}}
+<section class="card">
+  <header class="row"><h2>{{.Kind}} · <span class="wrap">{{.Address}}</span></h2>
+    {{if .Verified}}<span class="badge state-active">verified</span>{{else}}<span class="badge state-pending">not verified</span>{{end}}
+    {{if not .Enabled}}<span class="badge state-suspended">off</span>{{end}}</header>
+  {{if not .Verified}}
+    {{if eq .Kind "signal"}}
+    <form method="post" action="/notifications/{{.ID}}/code" class="row">{{template "csrf" $.CSRF}}
+      <label>Code from Signal <input name="code" inputmode="numeric" autocomplete="one-time-code" size="8" required></label>
+      <button type="submit">Verify</button></form>
+    {{else if eq .Kind "email"}}<p class="muted">Open the link in the email we sent.</p>{{else}}<p class="muted">Waiting for the webhook to echo its challenge.</p>{{end}}
+    <form method="post" action="/notifications/{{.ID}}/resend" class="inline">{{template "csrf" $.CSRF}}<button class="link" type="submit">Send again</button></form>
+  {{else}}
+  <form method="post" action="/notifications/{{.ID}}/settings" class="row">{{template "csrf" $.CSRF}}
+    <label>Minimum priority <select name="min_priority">{{$m := .MinPriority}}{{range (list "low" "normal" "high")}}<option{{if eq . $m}} selected{{end}}>{{.}}</option>{{end}}</select></label>
+    <label>Quiet from <input type="time" name="quiet_start" value="{{with .Quiet}}{{.Start}}{{end}}"></label>
+    <label>to <input type="time" name="quiet_end" value="{{with .Quiet}}{{.End}}{{end}}"></label>
+    <label>Time zone <input name="tz" value="{{with .Quiet}}{{.TZ}}{{else}}UTC{{end}}" size="16"></label>
+    <label class="check"><input type="checkbox" name="summary"{{if .IncludeSummary}} checked{{end}}> <span>include summary</span></label>
+    <label class="check"><input type="checkbox" name="enabled"{{if .Enabled}} checked{{end}}> <span>on</span></label>
+    <button type="submit" class="button secondary">Save</button>
+  </form>
+  <form method="post" action="/notifications/{{.ID}}/test" class="inline">{{template "csrf" $.CSRF}}<button class="link" type="submit">Send a test</button></form>
+  {{end}}
+  <form method="post" action="/notifications/{{.ID}}/delete" class="inline">{{template "csrf" $.CSRF}} · <button class="link danger" type="submit">Remove</button></form>
+</section>
+{{end}}
+<section class="card">
+  <h2>Add a channel</h2>
+  <form method="post" action="/notifications/add" class="stack">{{template "csrf" .CSRF}}
+    <div class="row">
+      <label>Kind <select name="kind"><option value="email">email</option><option value="signal">Signal</option><option value="webhook">webhook</option></select></label>
+      <label>Address <input name="address" required placeholder="you@example.com, +15551234567, https://…" size="34"></label>
+      <label>Minimum priority <select name="min_priority"><option>low</option><option>normal</option><option>high</option></select></label>
+      <label class="check"><input type="checkbox" name="summary" checked> <span>include summary</span></label>
+    </div>
+    <div class="row">
+      <label>Quiet from <input type="time" name="quiet_start"></label><label>to <input type="time" name="quiet_end"></label>
+      <label>Time zone <input name="tz" value="UTC" size="16"></label>
+      <button type="submit">Add</button>
+    </div>
+  </form>
+</section>
+<section class="card">
+  <h2>When someone votes my seat</h2>
+  <form method="post" action="/notifications/fyi" class="row">{{template "csrf" .CSRF}}
+    <label>Tell me <select name="result_fyi"><option value="every">every time</option><option value="off">never</option></select></label>
+    <button type="submit" class="button secondary">Save</button>
+  </form>
+</section>
+{{end}}

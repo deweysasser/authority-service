@@ -1,0 +1,19 @@
+{{define "content"}}{{$d := .Data}}
+<h1>Actors</h1>
+{{template "notice" $d}}
+<nav class="tabs" aria-label="State">{{range (list "" "pending" "active" "suspended" "rejected")}}<a href="/actors?state={{.}}"{{if eq . $d.State}} aria-current="page"{{end}}>{{or . "all"}}</a>{{end}}</nav>
+<div class="scroll"><table class="data"><thead><tr><th>Name</th><th>Kind</th><th>State</th><th>Roles</th><th>Since</th><th></th></tr></thead><tbody>
+{{range $d.List}}<tr>
+  <td><strong>{{.Name}}</strong>{{with .Email}} <span class="muted small">{{.}}</span>{{end}}{{with .Description}}<div class="small muted">{{.}}</div>{{end}}{{with .Operator}}<div class="small muted">operator {{.Name}}</div>{{end}}</td>
+  <td>{{.Kind}}</td><td>{{template "status" .State}}</td><td>{{join .Roles ", "}}</td><td>{{ago .CreatedAt}}</td>
+  <td class="row-actions">{{if ne .ID $d.Me}}{{$a := .}}
+    {{range (list "approve" "reject" "suspend" "resume")}}{{if or (and (eq . "approve") (eq $a.State "pending")) (and (eq . "reject") (eq $a.State "pending")) (and (eq . "suspend") (eq $a.State "active")) (and (eq . "resume") (eq $a.State "suspended"))}}
+    <form method="post" action="/actors/{{$a.ID}}/state" class="inline">{{template "csrf" $.CSRF}}<input type="hidden" name="state" value="{{$d.State}}"><button class="small{{if or (eq . "reject") (eq . "suspend")}} danger{{end}}" type="submit" name="verb" value="{{.}}">{{.}}</button></form>{{end}}{{end}}
+    {{if and $d.Admin (eq .Kind "human")}}<form method="post" action="/actors/{{.ID}}/role" class="inline">{{template "csrf" $.CSRF}}
+      <select name="role">{{range $d.Roles}}<option>{{.}}</option>{{end}}</select>
+      <button class="small" name="op" value="grant" type="submit">grant</button><button class="small danger" name="op" value="revoke" type="submit">revoke</button></form>{{end}}
+  {{end}}</td></tr>
+{{end}}
+</tbody></table></div>
+{{with $d.Next}}<p><a href="/actors?state={{$d.State}}&amp;after={{.}}">More</a></p>{{end}}
+{{end}}
