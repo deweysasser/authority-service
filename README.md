@@ -163,7 +163,7 @@ result rev 1: approved (quorum)
 Going beyond the request is refused: a host that wasn't asked for gives
 `422 scope-widened`, and a longer duration gives `422 duration-too-long`. A vote
 can be changed until the request is closed. A new vote **replaces** the old
-one: fields you don't narrow, and the duration, go back to what was requested.
+one: fields you don't narrow, and the time limits, go back to what was requested.
 Each change is a new result revision, which the asker sees.
 
 `--set` splits on commas, so escape them in a set with several items
@@ -213,7 +213,10 @@ result rev 1: rejected (veto)
 ### 7. Approvals end
 
 A time-limited approval **lapses** at `valid until`, and the asker is told.
-Nothing extends it; the asker files a new request.
+Nothing extends it; the asker files a new request. `--duration 30m` means "for up
+to 30 minutes", counted from when enough people have approved. `--until 18:00`
+means "not past 18:00", whenever they approve. Askers and approvers can use either
+or both.
 
 ```sh
 APPROVAL_TOKEN=$DEMO approval ask --to admin --title "Temp shell on build-7" \

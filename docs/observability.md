@@ -55,7 +55,7 @@ main listener. Keep it private: it is unauthenticated.
 | `approval_votes_total` | counter | `choice`, `voter_kind`, `narrowed` | Votes cast |
 | `approval_results_total` | counter | `status`, `reason` | Results reached, e.g. `approved`/`quorum`, `rejected`/`veto` |
 | `approval_time_to_result_seconds` | histogram | | Filing to first result |
-| `approval_granted_duration_seconds` | histogram | | Duration granted by each approving vote |
+| `approval_granted_duration_seconds` | histogram | | Longest time each approving vote could grant: its duration, or the time to its until if that is shorter |
 | `approval_lapse_lag_seconds` | histogram | | `valid_until` to lapse processed |
 | `approval_step_up_total` | counter | `result` (`required`, `ok`, `stale`, `evidence`) | Step-up sign-ins; `evidence` is a vote sent for a verified approval |
 | `approval_notifications_total` | counter | `channel`, `result` (`ok`, `retry`, `failed`) | Notification attempts |

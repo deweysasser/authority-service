@@ -204,6 +204,9 @@ with the same key. See
   without complaint, and may misbehave. **Take a backup before every
   upgrade**, and roll back by restoring it together with the old version.
 - Upgrade the server before the executors. Executors talk to the server's API.
+  With verified approvals, upgrade both together: a server and an executor
+  that sign different things refuse each other's approvals. See
+  [workflows.md](workflows.md#verified-approvals-evidence).
 
 ## Executors
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,7 +103,9 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	if t.PublicKey != want {
 		return workflow.Permanentf("evidence: the task's public key is not the approved one")
 	}
-	var ok []approval
+	// One approval per seat, its newest: an older one must neither count nor
+	// move the clock.
+	newest := map[int]approval{}
 	var reasons []string
 	for _, e := range t.Evidence {
 		a, err := checkOne(ctx, v, c, t, e, maxAge)
@@ -109,21 +113,22 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 			reasons = append(reasons, fmt.Sprintf("seat %d: %v", e.Seat, err))
 			continue
 		}
-		ok = append(ok, a)
+		if old, dup := newest[a.seat]; dup {
+			reasons = append(reasons, fmt.Sprintf("seat %d: counted already", a.seat))
+			if old.rev >= a.rev {
+				continue
+			}
+		}
+		newest[a.seat] = a
 	}
-	ok, short := lasting(ok, *t.ValidUntil)
+	ok, short := lasting(slices.SortedFunc(maps.Values(newest), func(a, b approval) int { return a.seat - b.seat }), *t.ValidUntil)
 	reasons = append(reasons, short...)
 	subs := map[string]bool{}
-	seats := map[int]bool{}
 	for _, a := range ok {
-		switch {
-		case seats[a.seat]:
-			reasons = append(reasons, fmt.Sprintf("seat %d: counted already", a.seat))
-		case subs[a.sub]:
+		if subs[a.sub] {
 			reasons = append(reasons, fmt.Sprintf("seat %d: the same approver as another seat", a.seat))
-		default:
-			subs[a.sub], seats[a.seat] = true, true
 		}
+		subs[a.sub] = true
 	}
 	if len(subs) < need {
 		return workflow.Permanentf("evidence: %d verified approval(s), %d needed (%s)", len(subs), need,
@@ -135,6 +140,7 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 // approval is one verified vote.
 type approval struct {
 	seat     int
+	rev      int
 	sub      string
 	signed   time.Time     // the token's iat: when the approver voted
 	duration time.Duration // 0: none given
@@ -217,7 +223,7 @@ func checkOne(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t workf
 			return approval{}, fmt.Errorf("claim %s doesn't hold", rule)
 		}
 	}
-	return approval{seat: e.Seat, sub: idt.Subject, signed: idt.IssuedAt,
+	return approval{seat: e.Seat, rev: e.VoteRev, sub: idt.Subject, signed: idt.IssuedAt,
 		duration: time.Duration(max(e.DurationMS, 0)) * time.Millisecond}, nil
 }
 

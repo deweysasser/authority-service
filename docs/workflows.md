@@ -155,7 +155,8 @@ per type:
 
 ## Expiry enforcement
 
-Every grant has a `valid_until`. Three layers enforce it.
+Every grant has a `valid_until`. The clock starts when the request is approved,
+not when the executor installs the grant. Three layers enforce it.
 
 1. **Native.** The mechanism expires the grant itself:
    `expiry-time="…"` on authorized_keys lines, `valid_before` on
@@ -794,7 +795,7 @@ executor will act on.
    approval on a request of that instance goes through a forced IdP sign-in
    (`max_age=0`, `prompt=login`) whose OIDC nonce is a hash of the instance, request,
    requester (name, issuer, subject), scope declaration, seat, vote revision,
-   granted scope and duration. The ID token is stored with the vote. Humans
+   granted scope, duration and until. The ID token is stored with the vote. Humans
    voting through the API (`approval vote`) get `401 verified-vote-required`:
    vote on the web page. Agents can still vote, but their votes carry no
    evidence.
@@ -814,10 +815,16 @@ executor will act on.
 
 Per token, the executor checks: IdP signature and audience (token expiry is
 not checked; validity is bounded below); the nonce recomputed from the task;
-`auth_time` present and fresh; the vote has a duration and lasts, from `iat`
-plus 2m slack, until `valid_until`; the vote's scope covers the granted
+`auth_time` present and fresh; the vote has a duration or an until, and an
+until isn't before `valid_until`; the vote's scope covers the granted
 scope; the approver is not the requester (issuer and subject); every
 `require_claims` rule. It counts one approval per seat and per subject.
+Durations count from when enough people approved. The executor can't see that
+moment, but it can't be later than the last verified approval, so each
+counted vote's duration, from the latest `iat` among them plus 2m slack, must
+reach `valid_until`. So a compromised server can't invent an approval, but it
+can start the clock as late as the last genuine one.
+
 Fewer than `approvals` is a permanent failure listing the reasons. The task's
 public key must equal the approved `public_key`.
 
@@ -825,6 +832,14 @@ Also refused permanently: a task with no evidence (the server instance lacks
 `--evidence`) and a requester with no IdP identity (a human created with
 `admin create-human` who never signed in). An unreachable IdP is a retryable
 failure. Revoke tasks are never checked.
+
+If an agent completes the quorum long after the humans voted, no verified
+approval proves when the clock started, and the executor refuses the grant.
+Have one of the humans vote again, then retry the grant.
+
+The server and the executors must run versions that sign the same things:
+upgrade them together, and have approvals given before the upgrade on
+still-pending requests cast again.
 
 The IdP must put `auth_time` in its ID tokens, and every claim named in
 `require_claims` too. The server asks only for the scopes `openid email
@@ -849,7 +864,7 @@ instances:
 
 ```sh
 approval request <standing> [--set field=value]... [--scope-file values.json]
-    [-d DURATION] [-j TEXT | --justification-file F|-] [--key FILE.pub]
+    [-d DURATION] [--until TIME] [-j TEXT | --justification-file F|-] [--key FILE.pub]
     [--no-wait] [--no-agent] [--json]
 ```
 
@@ -857,7 +872,8 @@ approval request <standing> [--set field=value]... [--scope-file values.json]
 |---|---|
 | `-s, --set` | Requested value. `set`: `a\,b\,c` (escape the commas, and quote for the shell); `flag`: `true`/`false`; `number`; others as text. Applied over `--scope-file`. |
 | `--scope-file` | JSON object of requested values. |
-| `-d, --duration` | At most the standing request's duration. Default: the standing request's. |
+| `-d, --duration` | For up to this long, from the approval; at most the standing request's duration. Default: the standing request's. |
+| `--until` | Not past this time: `18:00`, `"2026-12-18 18:00"` (local time) or RFC 3339. |
 | `-j, --justification`, `--justification-file` | Markdown. |
 | `--key` | Public key file to send. The private key is the same path without `.pub`. |
 | `--no-wait` | Print the link and code, exit. |
