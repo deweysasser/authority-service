@@ -94,6 +94,12 @@ func (s *Store) Vote(ctx context.Context, in VoteInput) (Request, error) {
 		default:
 			return fmt.Errorf("%w: request is %s", ErrClosed, req.State)
 		}
+		// A rejected request stays open to changed minds, but not to a first
+		// approval after the asker stopped waiting: that would start the clock
+		// of approvals given long ago.
+		if in.Approve && !in.EndNow && req.ApprovedAt == nil && req.ExpiresAt != nil && !req.ExpiresAt.After(now) {
+			return fmt.Errorf("%w: the request expired at %s without being approved", ErrClosed, req.ExpiresAt.Format(time.RFC3339))
+		}
 		cur := seat.Vote
 		curRev := 0
 		if cur != nil {
@@ -433,11 +439,12 @@ func narrowedLabel(req *Request, in VoteInput, granted scope.Values, limit scope
 			sc = true
 		}
 	}
-	du := false
-	if p := req.Duration; p != nil {
-		du = (limit.Duration != nil && *limit.Duration < time.Duration(p.Requested)) ||
-			(limit.Until != nil && (p.Until == nil || limit.Until.Before(*p.Until)))
+	var p scope.DurationPolicy
+	if req.Duration != nil {
+		p = *req.Duration
 	}
+	du := (limit.Duration != nil && (p.Requested == 0 || *limit.Duration < time.Duration(p.Requested))) ||
+		(limit.Until != nil && (p.Until == nil || limit.Until.Before(*p.Until)))
 	switch {
 	case sc && du:
 		return "both"

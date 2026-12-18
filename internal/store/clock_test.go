@@ -180,6 +180,29 @@ func TestDefaultExpiry(t *testing.T) {
 	assert.Equal(t, week, *r.ExpiresAt, "the asker decides")
 }
 
+// TestNoFirstApprovalAfterExpiry: a rejected request can't be turned into an
+// approval once the asker has stopped waiting.
+func TestNoFirstApprovalAfterExpiry(t *testing.T) {
+	f := setup(t)
+	ctx := context.Background()
+	two := func(n *NewRequest) { n.Quorum = 2 }
+	never := f.ask(t, two, "alice", "bob")
+	f.vote(t, never, f.alice, VoteInput{Approve: true, Duration: hours(1)})
+	f.vote(t, never, f.bob, VoteInput{})
+	once := f.ask(t, two, "alice", "bob")
+	f.vote(t, once, f.alice, VoteInput{Approve: true, Until: ptr(f.clk.Now().Add(72 * time.Hour))})
+	f.clk.Add(23 * time.Hour)
+	f.vote(t, once, f.bob, VoteInput{Approve: true})
+	f.vote(t, once, f.bob, VoteInput{})
+
+	f.clk.Add(time.Hour)
+	_, err := f.s.Vote(ctx, VoteInput{RequestID: never.ID, ActorID: f.bob.ID, Approve: true, ExpectedRev: 1})
+	assert.ErrorIs(t, err, ErrClosed)
+	assert.Equal(t, ReqApproved, f.vote(t, once, f.bob, VoteInput{Approve: true}).State, "its clock started in time")
+}
+
+func ptr[T any](v T) *T { return &v }
+
 func TestStandingUntil(t *testing.T) {
 	f := workflowFixture(t)
 	ctx := context.Background()
@@ -232,7 +255,7 @@ func TestEvidenceBindsUntil(t *testing.T) {
 func TestMigrateApprovalClock(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "a.db")
-	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Millisecond) // the migration uses the real time
 	db, err := sql.Open("sqlite", "file:"+path)
 	require.NoError(t, err)
 	for _, n := range []string{"0001_init", "0002_delegation", "0003_oidc", "0004_notify", "0005_workflow", "0006_indexes"} {
@@ -253,7 +276,7 @@ func TestMigrateApprovalClock(t *testing.T) {
 	for _, r := range []struct {
 		id, state string
 		until     any
-	}{{"pend", "pending", nil}, {"appr", "approved", ms(time.Hour)}} {
+	}{{"pend", "pending", nil}, {"gone", "pending", nil}, {"appr", "approved", ms(time.Hour)}} {
 		exec(`INSERT INTO requests (id, client_id, code, title, justification, question, scope, duration, quorum, veto,
 			min_human_approvals, priority, revisable, state, revision, result_valid_until, created_at)
 			VALUES (?,'c',?,'t','','','{}','{"requested":"4h"}',2,1,0,'normal',1,?,?,?,?)`,
@@ -266,6 +289,7 @@ func TestMigrateApprovalClock(t *testing.T) {
 		VALUES ('appr',2,1,1,'{}',?,'b','["b"]',?)`, ms(3*time.Hour), ms(-30*time.Minute))
 	exec(`INSERT INTO result_revisions (request_id, revision, status, scope, valid_until, reason, tally, at)
 		VALUES ('appr',1,'approved','{}',?,'quorum','{}',?)`, ms(time.Hour), ms(-30*time.Minute))
+	exec(`UPDATE votes SET valid_until = ? WHERE request_id = 'gone'`, ms(-time.Minute))
 	require.NoError(t, db.Close())
 
 	clk := &clock{t: now}
@@ -282,7 +306,12 @@ func TestMigrateApprovalClock(t *testing.T) {
 	r, err = s.Request(ctx, "pend")
 	require.NoError(t, err)
 	assert.Nil(t, r.ApprovedAt)
+	require.NotNil(t, r.ExpiresAt)
+	assert.WithinDuration(t, now.Add(24*time.Hour), *r.ExpiresAt, time.Minute)
 	assert.Equal(t, 2*time.Hour, time.Duration(*r.Seats[0].Vote.Duration), "a waiting one becomes a duration")
+	r, err = s.Request(ctx, "gone")
+	require.NoError(t, err)
+	assert.True(t, r.Seats[0].Vote.Expired, "one that ran out before the upgrade isn't revived")
 	clk.Add(3 * time.Hour)
 	r, err = s.Vote(ctx, VoteInput{RequestID: "pend", ActorID: "b", Approve: true})
 	require.NoError(t, err)
@@ -294,4 +323,80 @@ func TestMigrateApprovalClock(t *testing.T) {
 	r, err = s.Request(ctx, "appr")
 	require.NoError(t, err)
 	assert.Equal(t, ReqLapsed, r.State)
+}
+
+func TestNarrowedLabel(t *testing.T) {
+	now := time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC)
+	asked := &scope.DurationPolicy{Requested: scope.Duration(4 * time.Hour), Until: ptr(now.Add(6 * time.Hour))}
+	for name, c := range map[string]struct {
+		p     *scope.DurationPolicy
+		limit scope.Limit
+		want  string
+	}{
+		"open-ended":    {nil, scope.Limit{}, "none"},
+		"limit added":   {nil, scope.Limit{Duration: hours(1)}, "duration"},
+		"until added":   {&scope.DurationPolicy{Requested: scope.Duration(time.Hour)}, scope.Limit{Duration: hours(1), Until: &now}, "duration"},
+		"as requested":  {asked, scope.Limit{Duration: hours(4), Until: asked.Until}, "none"},
+		"shorter":       {asked, scope.Limit{Duration: hours(3), Until: asked.Until}, "duration"},
+		"earlier until": {asked, scope.Limit{Duration: hours(4), Until: ptr(now.Add(time.Hour))}, "duration"},
+	} {
+		assert.Equal(t, c.want, narrowedLabel(&Request{Duration: c.p}, VoteInput{Approve: true}, nil, c.limit), name)
+	}
+}
+
+func TestExpiryNeverPastUntil(t *testing.T) {
+	f := setup(t)
+	until := f.clk.Now().Add(2 * time.Hour)
+	for name, c := range map[string]struct{ given, want time.Time }{
+		"later is cut":    {until.Add(time.Hour), until},
+		"earlier is kept": {until.Add(-time.Hour), until.Add(-time.Hour)},
+	} {
+		r := f.ask(t, func(n *NewRequest) { n.ExpiresAt, n.Duration = &c.given, &scope.DurationPolicy{Until: &until} }, "alice")
+		assert.Equal(t, c.want, *r.ExpiresAt, name)
+		n := noticeFor(&r, NAssigned)
+		assert.Empty(t, n.Duration)
+		assert.Equal(t, until, *n.Until)
+	}
+}
+
+// TestRevoteReminders: daily per ended approval, and again for the next one.
+func TestRevoteReminders(t *testing.T) {
+	f := setup(t)
+	verifiedSignal(t, f, f.alice.ID, "+15550000001")
+	remind := func() int { // how many alice gets
+		t.Helper()
+		_, err := f.s.RunReminders(context.Background())
+		require.NoError(t, err)
+		return len(drain(t, f))
+	}
+	week := f.clk.Now().Add(7 * 24 * time.Hour)
+	r := f.ask(t, func(n *NewRequest) { n.Quorum, n.ExpiresAt = 2, &week }, "alice", "bob")
+	drain(t, f)
+	f.vote(t, r, f.alice, VoteInput{Approve: true, Until: ptr(f.clk.Now().Add(time.Hour))})
+	f.clk.Add(time.Hour)
+	assert.Equal(t, 1, remind())
+	assert.Zero(t, remind())
+	f.clk.Add(RemindEvery)
+	assert.Equal(t, 1, remind())
+	f.vote(t, r, f.alice, VoteInput{Approve: true, Until: ptr(f.clk.Now().Add(time.Minute))})
+	assert.Zero(t, remind())
+	f.clk.Add(time.Minute)
+	assert.Equal(t, 1, remind())
+}
+
+// TestResolvedWithoutExpiredSeat: a seat whose approval ended before the
+// request resolved is told it was decided without them.
+func TestResolvedWithoutExpiredSeat(t *testing.T) {
+	f := setup(t)
+	verifiedSignal(t, f, f.alice.ID, "+15550000001")
+	verifiedSignal(t, f, f.bob.ID, "+15550000002")
+	r := f.ask(t, func(n *NewRequest) { n.Quorum = 2 }, "alice", "bob", "carl")
+	f.vote(t, r, f.alice, VoteInput{Approve: true, Until: ptr(f.clk.Now().Add(time.Minute))})
+	f.clk.Add(time.Hour)
+	f.vote(t, r, f.bob, VoteInput{Approve: true})
+	drain(t, f)
+	require.Equal(t, ReqApproved, f.vote(t, r, f.carl, VoteInput{Approve: true}).State)
+	items := drain(t, f)
+	require.Equal(t, []string{"channel:resolved_without_you"}, events(items))
+	assert.Equal(t, f.alice.ID, items[0].ActorID)
 }

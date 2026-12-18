@@ -8,7 +8,13 @@ ALTER TABLE requests ADD COLUMN approved_at INTEGER;
 UPDATE requests SET approved_at = (
     SELECT min(v.at) FROM result_revisions v WHERE v.request_id = requests.id AND v.status = 'approved');
 
--- Approvals already counted keep the end they were given. Those still
--- waiting for others become durations, which haven't started.
+-- Requests that need several approvals and have no expiry get the new
+-- default, so that an approval doesn't wait forever to start its clock.
+UPDATE requests SET expires_at = (unixepoch() + 86400) * 1000
+WHERE expires_at IS NULL AND approved_at IS NULL AND quorum > 1 AND state IN ('pending', 'rejected');
+
+-- Approvals already counted, and those that have run out, keep the end they
+-- were given. Live ones still waiting for others become durations, which
+-- haven't started.
 UPDATE votes SET duration_ms = until - at, until = NULL
-WHERE until > at AND request_id IN (SELECT id FROM requests WHERE state = 'pending');
+WHERE until > at AND until > unixepoch() * 1000 AND request_id IN (SELECT id FROM requests WHERE state = 'pending');

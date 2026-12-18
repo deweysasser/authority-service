@@ -85,13 +85,14 @@ controls (executors, verified approvals) are in [workflows.md](workflows.md).
   widening vote is refused with `422 scope-widened` or `422
   duration-too-long`. See [concepts.md](concepts.md).
 - The granted scope is the intersection of all live approvals, and
-  `valid_until` is the earliest among them.
+  `valid_until` is the earliest end among them. Durations start once, when the
+  requirements are first met: no later vote, by anyone, restarts them.
 - One actor per seat. Votes on one request are serialized on its row, and
   `expected_vote_rev` guards against racing updates.
 - `min_human_approvals` stops agents from forming a quorum by themselves.
 - Silence is never approval. An unresolved request stays pending, and becomes
-  `expired` at its `expires_at` if it has one (`ask --expires`, or a standing
-  request's `default_expiry`). The asker gets nothing it can act on.
+  `expired` at its `expires_at` if it has one (`ask --expires`, a standing
+  request's `default_expiry`, or 24 hours when it needs more than one approval). The asker gets nothing it can act on.
 
 ## Agents
 
@@ -136,7 +137,7 @@ Details: [notifications.md](notifications.md#egress-rules).
 
 For workflows, **verified approvals** (`workflows put --evidence`) bind every
 human approval to a fresh IdP sign-in whose nonce commits to the request, the
-scope and the vote. The executor checks the ID tokens against the IdP's keys and
+scope, the time limits and the vote. The executor checks the ID tokens against the IdP's keys and
 recomputes the quorum itself, so a compromised server can't forge an approval
 the executor will act on. The executor's local `max_duration` is a limit the
 server can't override. See [workflows.md](workflows.md).

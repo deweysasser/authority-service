@@ -112,8 +112,8 @@ application/problem+json`. `type` is a bare slug, not a URI.
 | 409 | `conflict` | Duplicate name or key, illegal state transition, too many pending registrations |
 | 410 | `lease-gone` | Executor lease expired, taken over, or not this executor's |
 | 422 | `invalid` | A field failed validation |
-| 422 | `scope-widened` | A granted or requested value is outside what was requested (also a non-positive vote duration) |
-| 422 | `duration-too-long` | A vote's duration exceeds the requested duration or 720h |
+| 422 | `scope-widened` | A granted or requested value is outside what was requested (also a non-positive vote duration, or an `until` already past) |
+| 422 | `duration-too-long` | A vote's duration exceeds the requested duration or 720h, or its `until` is later than the requested one or over 720h away |
 | 422 | `client-not-accepted` | A named human doesn't exist, isn't active, or hasn't accepted the client (indistinguishable) |
 | 422 | `callback-not-allowed` | `callback` is not under the client's allowlist, or the client has no callback secret |
 | 422 | `already-seated` | The delegate can't take the seat: it holds, voted or escalated a seat of the request, is the case's requester, or is an agent and the request needs `fresh_auth` |
@@ -291,7 +291,7 @@ every viewer, and it is the `request` of a callback.
 | `renews` | string, omitted | Id of the request this one renews |
 | `title`, `justification`, `question` | string | Asker's text; justification is Markdown. Justification, question, context and vote notes are deleted `--resolved-retention` (default 1 year) after the request finishes |
 | `scope` | schema | `{"fields": [...]}`; `requested` values are as sent for a one-off request, normalized for a case; `{"fields": null}` when there is no scope |
-| `duration` | object, omitted | `{"requested": "4h0m0s", "required": true}` |
+| `duration` | object, omitted | `{"requested": "4h0m0s", "until": "<time>", "required": true}`, each omitted when unset |
 | `quorum` | int | |
 | `veto` | bool | |
 | `min_human_approvals` | int | |
@@ -299,11 +299,12 @@ every viewer, and it is the `request` of a callback.
 | `revisable` | bool | `false`: the request closes with its first result |
 | `context` | object, omitted | Asker's JSON object |
 | `seats` | array | See below |
-| `tally` | object | `{approve, reject, not_voted}` over current votes |
+| `tally` | object | `{approve, reject, not_voted}` over current votes. While pending, an `expired` approval counts as not voted |
 | `result` | object or `null` | The latest entry of `history` |
 | `history` | array | Every result revision, oldest first |
 | `created_at` | time | |
 | `expires_at` | time, omitted | Pending past this → `expired` |
+| `approved_at` | time, omitted | When the approval requirements were first met. Every approval's duration counts from it; it never moves |
 | `resolved_at` | time, omitted | First result |
 | `closed_at` | time, omitted | Closed, withdrawn or expired |
 | `acted_on` | int, omitted | Revision the asker said it acted on at close |
@@ -328,7 +329,10 @@ Vote (`seats[].vote`):
 |---|---|---|
 | `choice` | string | `approve` or `reject` |
 | `scope` | values, omitted | Approvals: the complete granted scope |
-| `valid_until` | time, omitted | Approvals with a duration |
+| `duration` | duration, omitted | Approvals: for up to this long, from `approved_at` |
+| `until` | time, omitted | Approvals: not past this |
+| `valid_until` | time, omitted | When the approval ends. Absent if it is open-ended, or has a duration that hasn't started (no `approved_at`) |
+| `expired` | bool, omitted | `true` once the approval has ended and no longer counts. On a pending request the seat can, and is asked to, vote again |
 | `note` | string, omitted | |
 | `by` | ref | Actor who cast it (`kind` `human` or `agent`) |
 | `at` | time | |
@@ -341,20 +345,20 @@ Result revision (`result`, `history[]`):
 | `revision` | int | |
 | `status` | string | `approved`, `rejected`, `lapsed` |
 | `scope` | values, omitted | Approved: intersection of live approvals |
-| `valid_until` | time, omitted | Approved: earliest `valid_until` among live approvals; absent means open-ended |
+| `valid_until` | time, omitted | Approved: earliest end among live approvals; absent means open-ended |
 | `reason` | string | `quorum`, `veto`, `no-quorum`, `quorum-lost`, `lapsed`, `relinquished` |
 | `tally` | object | Tally when this revision was recorded |
 | `at` | time | |
 
 Act on `result.scope` and `result.valid_until`, not on what you asked for.
 
-How results are computed: live approvals are approve votes whose
-`valid_until` has not passed. With `veto`, any reject gives `rejected`
+How results are computed: live approvals are approve votes that haven't
+ended; a duration only runs once `approved_at` is set. With `veto`, any reject gives `rejected`
 (`veto`). Live approvals ≥ `quorum` and live human approvals ≥
 `min_human_approvals` gives `approved` (`quorum`). An approved request that
 falls short becomes `lapsed` if an approval ran out or was ended, else
 `rejected` (`quorum-lost`). A pending request that can no longer reach the
-quorum with its unvoted seats is `rejected` (`no-quorum`). A resolved request
+quorum with its open seats (unvoted, or with an ended approval) is `rejected` (`no-quorum`). A resolved request
 never returns to `pending`. `lapsed` is final.
 
 ### Grant object
@@ -464,24 +468,30 @@ none; it is still the only scope every approver agreed to.
 `duration` on a request or standing request:
 
 ```json
-{"requested": "4h", "required": true}
+{"requested": "4h", "until": "2026-12-18T18:00:00Z", "required": true}
 ```
 
 | Key | Type | Rules |
 |---|---|---|
-| `requested` | duration | 0 to 720h |
-| `required` | bool | Needs `requested` > 0 |
+| `requested` | duration | For up to this long, from when enough people approve. 0 to 720h |
+| `until` | time | Not past this, whenever people approve. In the future, within 720h. Not allowed on a standing request |
+| `required` | bool | Needs `requested` > 0 or `until` |
 
 Out-of-range values are `422 invalid`; a string that isn't a duration is
 `400 bad-request`. Effect on votes:
 
-- An approval without `duration` gets `requested` (if > 0), else it is
-  open-ended.
+- An approval without `duration` gets `requested` (if > 0), and one without
+  `until` gets the requested `until`. With neither it is open-ended.
 - An approval with `duration` must be > 0 (else `422 scope-widened`), ≤720h,
   and ≤ `requested` when `requested` > 0 (else `422 duration-too-long`).
-- `valid_until` = vote time + granted duration.
+- An approval with `until` must be in the future (else `422 scope-widened`),
+  within 720h, and not after the requested `until` (else `422
+  duration-too-long`).
+- The approval ends at `approved_at` + duration or at `until`, whichever comes
+  first. `approved_at` is set once, when the requirements are first met, so a
+  later vote can shorten the time but not restart it.
 - `required` has no effect at vote time beyond the rules above: any request
-  with `requested` > 0 yields time-limited approvals. It is checked when a
+  with `requested` > 0 or `until` yields time-limited approvals. It is checked when a
   standing request binds a workflow instance (see
   [Create standing](#post-standing)).
 
@@ -504,10 +514,10 @@ Headers: `Idempotency-Key` (optional, see [Idempotency](#idempotency)).
 | `justification` | string | no | ≤8000 bytes; Markdown |
 | `question` | string | no | ≤1000 bytes |
 | `scope` | schema / values | no | One-off: a [schema](#schema). Case: [values](#values-and-narrowing) |
-| `duration` | duration policy | no | See [Duration policy](#duration-policy). Case: `requested` may lower the standing maximum, not raise it |
+| `duration` | duration policy | no | See [Duration policy](#duration-policy). Case: `requested` may lower the standing maximum, not raise it; `until` may be added |
 | `fresh_auth` | duration | no | > 0. Votes by humans need a sign-in this recent; agents can't vote and seats never route to agents. Case: may only tighten the standing value |
 | `priority` | string | no | `low`, `normal` (default), `high` |
-| `expires_at` | time | no | In the future. Case default: the standing `default_expiry` |
+| `expires_at` | time | no | In the future. Default: for a case the standing `default_expiry`; else 24h from now if `quorum` > 1; else none. Never later than `duration.until` |
 | `revisable` | bool | no | Default `true`. `false` closes the request with its first result |
 | `callback` | string | no | https URL, ≤2048, under the client's [allowlist](#callbacks-allowlist) |
 | `context` | object | no | JSON object, ≤16 KiB |
@@ -602,7 +612,8 @@ be a seat's assignee, or a human anywhere in a seat's chain; otherwise
 | `choice` | string | yes | `approve` or `reject` |
 | `expected_vote_rev` | int | yes (0 for the first vote) | Must equal the seat's current `vote_rev` |
 | `scope` | values | no | Approvals only: narrowed values |
-| `duration` | duration | no | Approvals only. `"0"` ends the seat's existing approval now |
+| `duration` | duration | no | Approvals only: for up to this long, from `approved_at`. `"0"` ends the seat's existing approval now |
+| `until` | time | no | Approvals only: not past this |
 | `note` | string | no | ≤2000 |
 
 ```json
@@ -616,16 +627,17 @@ Rules and errors:
 | Condition | Status `type` |
 |---|---|
 | `choice` not approve/reject; unparsable `duration` | 422 `invalid` |
-| A reject with `scope` or `duration` | 422 `invalid` |
+| A reject with `scope`, `duration` or `until`; `duration: "0"` with `until` | 422 `invalid` |
+| A duration that, counted from `approved_at`, is already over | 422 `invalid` |
 | `duration: "0"` without a current approve vote on the seat | 422 `invalid` |
 | `expected_vote_rev` mismatch | 409 `vote-conflict` (detail names the current `vote_rev`) |
-| Request not `pending`/`approved`/`rejected` | 409 `closed` |
+| Request not `pending`/`approved`/`rejected`; an approval of a never-approved request past `expires_at` | 409 `closed` |
 | Agent changing a vote cast by someone else | 403 `forbidden` |
 | Agent voting on a request with `fresh_auth` | 403 `forbidden` |
 | Human whose token's `auth_time` is older than `min(--vote-max-auth-age, fresh_auth)` | 401 `step-up-required`, `Location: /r/{id}` |
 | Human approval on a workflow instance with `evidence: oidc` | 401 `verified-vote-required`, `Location: /r/{id}` |
 | Scope outside the request | 422 `scope-widened` |
-| Duration over requested or 720h | 422 `duration-too-long` |
+| Duration over requested or 720h; `until` later than requested or over 720h away | 422 `duration-too-long` |
 | Agent over 60/min | 429 `rate-limited` |
 
 Race handling: read the seat's `vote.vote_rev` (0 if `vote` is `null`), send
@@ -729,7 +741,7 @@ Create. Humans only.
 | `question` | string | no | ≤1000 |
 | `description` | string | no | ≤8000 |
 | `scope` | schema | no | [Schema](#schema) |
-| `duration` | duration policy | no | |
+| `duration` | duration policy | no | Without `until` |
 | `default_expiry` | duration | no | > 0 |
 | `fresh_auth` | duration | no | > 0 |
 | `requesters` | object | no | `{"humans": [...], "agents": [...], "claims": {"groups": ["oncall"]}}`. `"*"` means any active one. `claims` matches a human's OIDC claims (string or list of strings) |
@@ -1021,7 +1033,7 @@ Query: `wait` (long poll, max 60s). Each call records `last_seen_at`.
 | `public_key` | string, omitted | From the `public_key` scope field |
 | `installed` | JSON, omitted | The last outcome's `installed` record for this grant |
 | `schema` | schema, omitted | Instances with `evidence: oidc` only |
-| `evidence` | array, omitted | Instances with `evidence: oidc`: `[{seat, vote_rev, scope, duration_ms, token}]`, one per current human approval with an ID token |
+| `evidence` | array, omitted | Instances with `evidence: oidc`: `[{seat, vote_rev, scope, duration_ms, until_ms, token}]` (0 when the vote gives no such limit), one per current human approval with an ID token |
 | `expires_at` | time | Lease expiry |
 
 A grant or update task whose request is no longer approved when claimed is
@@ -1282,7 +1294,7 @@ Withdrawals send no callback.
 `expired`, `closed`, `grant_active`, `grant_failed`, `revoke_failed`,
 `result_fyi`, `test`. `notice` fields (all optional): `event`, `request_id`,
 `code`, `channel_id`, `title`, `client`, `priority`, `needed`, `duration`,
-`expires_at`, `valid_until`, `status`, `summary`, `by`, `note`, `standing`.
+`until`, `expires_at`, `valid_until`, `status`, `summary`, `by`, `note`, `standing`.
 `summary` is blanked when the channel's `include_summary` is false.
 Notifications never carry scope values or context.
 
