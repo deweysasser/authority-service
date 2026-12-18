@@ -161,3 +161,17 @@ func TestMetrics(t *testing.T) {
 	assert.Contains(t, out, `approval_requests_pending{priority="normal"} 0`)
 	assert.Contains(t, out, `approval_actors{kind="human",state="active"} 2`)
 }
+
+// TestAuditNeedsViewAll: auditors read the audit log without being admins,
+// as on the web page; nobody else can tell it exists.
+func TestAuditNeedsViewAll(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	require.NoError(t, e.srv.Store().GrantRole(ctx, store.AdminCLI, e.aliceID, store.RoleViewAll))
+	code, _ := e.do("GET", "/admin/audit", e.alice, nil)
+	assert.Equal(t, http.StatusOK, code)
+	code, _ = e.do("GET", "/admin/actors", e.alice, nil)
+	assert.Equal(t, http.StatusNotFound, code, "view_all alone administers nothing")
+	code, _ = e.do("GET", "/admin/audit", e.bob, nil)
+	assert.Equal(t, http.StatusNotFound, code)
+}

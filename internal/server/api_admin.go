@@ -95,7 +95,7 @@ func (s *Server) adminActorVerb(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
-	if !s.requireRole(w, r, store.RoleAdmin) {
+	if !s.requireRole(w, r, store.RoleViewAll) {
 		return
 	}
 	q := r.URL.Query()
