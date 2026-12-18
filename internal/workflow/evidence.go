@@ -17,13 +17,15 @@ type Evidence struct {
 	Seat       int          `json:"seat"`
 	VoteRev    int          `json:"vote_rev"`
 	Scope      scope.Values `json:"scope"`
-	DurationMS int64        `json:"duration_ms"`
+	DurationMS int64        `json:"duration_ms"` // 0: none given
+	UntilMS    int64        `json:"until_ms"`    // Unix ms; 0: none given
 	Token      string       `json:"token"`
 }
 
 // Binding is what a verified approval's nonce commits to: the workflow
 // instance, the request, who it is for (name and IdP identity), its scope
-// declaration, the seat's vote and what it granted.
+// declaration, the seat's vote and what it granted: the scope, how long from
+// when enough people approved, and the time it may not go past.
 type Binding struct {
 	Instance   string       `json:"instance"`
 	RequestID  string       `json:"request_id"`
@@ -35,6 +37,7 @@ type Binding struct {
 	VoteRev    int          `json:"vote_rev"`
 	Scope      scope.Values `json:"scope"`
 	DurationMS int64        `json:"duration_ms"`
+	UntilMS    int64        `json:"until_ms"`
 }
 
 // Nonce is the OIDC nonce for a binding. The server and the executor
@@ -44,7 +47,7 @@ func (b Binding) Nonce() string {
 		V string `json:"v"`
 		Binding
 		Choice string `json:"choice"`
-	}{"approval-evidence-2", b, "approve"})
+	}{"approval-evidence-3", b, "approve"})
 	sum := sha256.Sum256(enc)
-	return "ae2." + base64.RawURLEncoding.EncodeToString(sum[:])
+	return "ae3." + base64.RawURLEncoding.EncodeToString(sum[:])
 }

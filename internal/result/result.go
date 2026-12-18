@@ -32,11 +32,11 @@ const (
 
 // Vote is one seat's current vote.
 type Vote struct {
-	Seat       int
-	Approve    bool // false means reject
-	Human      bool
-	Scope      scope.Values // granted scope (output of Schema.Grant); approvals only
-	ValidUntil *time.Time   // nil means open-ended
+	Seat    int
+	Approve bool // false means reject
+	Human   bool
+	Scope   scope.Values // granted scope (output of Schema.Grant); approvals only
+	Limit   scope.Limit  // how long the approval lasts; approvals only
 }
 
 // Result is what the votes add up to.
@@ -56,23 +56,24 @@ type Input struct {
 	Votes    []Vote // at most one per seat: the current vote
 	Current  Result
 	Schema   scope.Schema
-	Now      time.Time
-}
-
-func (v Vote) liveAt(now time.Time) bool {
-	return v.ValidUntil == nil || v.ValidUntil.After(now)
+	// Start is when enough people first approved, which starts every
+	// duration. Nil if they haven't: durations then don't run down.
+	Start *time.Time
+	Now   time.Time
 }
 
 // Compute returns the request's result.
 //
-//  1. Live approvals are approve votes whose validity has not run out.
+//  1. Durations count from Start, or from now while nobody has started them.
+//     Live approvals are approve votes whose limit has not run out.
 //  2. With veto, any reject → rejected (veto).
 //  3. Live approvals ≥ quorum and live human approvals ≥ min_human →
 //     approved, scope = intersection of live approvals, valid_until = the
-//     earliest of theirs.
+//     earliest end among them.
 //  4. Current approved but step 3 fails: lapsed if an approval ran out (or
 //     was ended), else rejected (quorum-lost).
-//  5. Quorum can no longer be reached → rejected (no-quorum).
+//  5. Quorum can no longer be reached → rejected (no-quorum). A seat whose
+//     approval ran out can approve again, like one that hasn't voted.
 //  6. Otherwise pending, unless already resolved: a resolved request never
 //     returns to pending.
 //
@@ -81,20 +82,30 @@ func Compute(in Input) Result {
 	if in.Current.Status == Lapsed {
 		return in.Current
 	}
+	start := in.Now
+	if in.Start != nil {
+		start = *in.Start
+	}
 
 	var live []Vote
+	var until *time.Time
 	humans, expired, rejects := 0, 0, 0
 	for _, v := range in.Votes {
-		switch {
-		case !v.Approve:
+		if !v.Approve {
 			rejects++
-		case v.liveAt(in.Now):
-			live = append(live, v)
-			if v.Human {
-				humans++
-			}
-		default:
+			continue
+		}
+		end := v.Limit.End(start)
+		if end != nil && !end.After(in.Now) {
 			expired++
+			continue
+		}
+		live = append(live, v)
+		if v.Human {
+			humans++
+		}
+		if end != nil && (until == nil || end.Before(*until)) {
+			until = end
 		}
 	}
 
@@ -103,15 +114,9 @@ func Compute(in Input) Result {
 	}
 
 	if len(live) >= in.Quorum && humans >= in.MinHuman {
-		r := Result{Status: Approved, Reason: ReasonQuorum, Scope: live[0].Scope}
+		r := Result{Status: Approved, Reason: ReasonQuorum, Scope: live[0].Scope, ValidUntil: until}
 		for _, v := range live[1:] {
 			r.Scope = in.Schema.Intersect(r.Scope, v.Scope)
-		}
-		for _, v := range live {
-			if v.ValidUntil != nil && (r.ValidUntil == nil || v.ValidUntil.Before(*r.ValidUntil)) {
-				t := *v.ValidUntil
-				r.ValidUntil = &t
-			}
 		}
 		return r
 	}
@@ -123,13 +128,10 @@ func Compute(in Input) Result {
 		return Result{Status: Rejected, Reason: ReasonQuorumLost}
 	}
 
-	// Seats that could still approve: unvoted ones. A rejecting seat could
-	// change its mind, but the request is judged on current votes.
-	unvoted := in.Seats - len(in.Votes)
-	if unvoted < 0 {
-		unvoted = 0
-	}
-	if len(live)+unvoted < in.Quorum || humans+unvoted < in.MinHuman {
+	// Seats that could still approve. A rejecting seat could change its
+	// mind, but the request is judged on current votes.
+	open := max(in.Seats-rejects-len(live), 0)
+	if len(live)+open < in.Quorum || humans+open < in.MinHuman {
 		return Result{Status: Rejected, Reason: ReasonNoQuorum}
 	}
 

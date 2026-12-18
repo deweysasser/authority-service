@@ -51,14 +51,14 @@
     </div>
     {{end}}
     </fieldset>
-    {{if $r.Duration}}
     <fieldset><legend>{{(help "duration").Label}}{{template "help" (help "duration")}}</legend>
-      <label class="check"><input type="radio" name="duration" value="requested"{{if or (not $p.Form) (eq $p.Form.Duration "requested") (eq $p.Form.Duration "")}} checked{{end}}> <span>{{or $p.Requested "open-ended"}} (requested)</span></label>
+      <label class="check"><input type="radio" name="duration" value="requested"{{if or (not $p.Form) (eq $p.Form.Duration "requested") (eq $p.Form.Duration "")}} checked{{end}}> <span>{{if $p.Requested}}up to {{$p.Requested}}{{else}}no limit{{end}} (requested)</span></label>
       {{range $p.Presets}}<label class="check"><input type="radio" name="duration" value="{{.}}"{{if and $p.Form (eq $p.Form.Duration .)}} checked{{end}}> <span>{{.}}</span></label>{{end}}
       <label class="check"><input type="radio" name="duration" value="custom"{{if and $p.Form (eq $p.Form.Duration "custom")}} checked{{end}}> <span>other</span></label>
       <input type="text" name="duration_custom" placeholder="e.g. 90m" size="8" value="{{if $p.Form}}{{$p.Form.Custom}}{{end}}" aria-label="Custom duration">
+      <div class="field"><label>{{(help "until").Label}} <input type="datetime-local" name="until" autocomplete="off"{{with $p.Until}} value="{{input .}}" data-utc="{{iso .}}"{{end}}> <span class="until-zone muted">(UTC)</span></label>{{template "help" (help "until")}}
+        {{if $r.Duration}}{{with $r.Duration.Until}}<span class="requested">requested: {{template "time" .}}</span>{{end}}{{end}}</div>
     </fieldset>
-    {{end}}
     <label>{{(help "note").Label}} <textarea name="note" rows="2" maxlength="2000">{{if $p.Form}}{{$p.Form.Note}}{{end}}</textarea></label>
     <div class="decision">
       <button type="submit" name="choice" value="approve" class="approve">Approve</button>
@@ -110,7 +110,10 @@
       <div><strong>{{template "ref" .Assignee}}</strong>{{if ne .Assignee.ID .Owner.ID}} <span class="muted">for {{.Owner.Name}}</span>{{end}}
         — {{with .Vote}}<span class="badge state-{{if eq .Choice "approve"}}approved{{else}}rejected{{end}}">{{.Choice}}</span> {{ago .At}}{{if and .By.ID (ne .By.ID $s.Assignee.ID)}} <span class="muted">by {{.By.Name}}</span>{{end}}{{else}}<span class="muted">not voted</span>{{end}}</div>
       {{if gt (len .Chain) 1}}<div class="chain">{{(help "chain").Label}}: {{range $i, $c := .Chain}}{{if $i}} → {{end}}{{$c.Name}}{{end}}</div>{{end}}
-      {{with .Vote}}{{with .Note}}<div class="small">“{{.}}”</div>{{end}}{{with .ValidUntil}}<div class="small muted">until {{when .}}</div>{{end}}{{end}}
+      {{with .Vote}}{{with .Note}}<div class="small">“{{.}}”</div>{{end}}{{if eq .Choice "approve"}}<div class="small muted">
+        {{- if .Expired}}ended{{with .ValidUntil}} {{when .}}{{else}}{{with .Until}} {{when .}}{{end}}{{end}}{{if eq $r.State "pending"}}; asked again{{end}}
+        {{- else if .ValidUntil}}until {{when .ValidUntil}}
+        {{- else}}{{with .Duration}}for up to {{dur (durOf .)}} once enough approve{{end}}{{with .Until}}, not past {{when .}}{{end}}{{end}}</div>{{end}}{{end}}
     </li>
   {{end}}
   </ol>

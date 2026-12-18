@@ -69,8 +69,8 @@ func (ev *evidenceVerifiers) get(ctx context.Context, c *EvidenceConfig) (idToke
 
 // verifyEvidence checks that enough distinct humans approved what the task
 // asks for: each token is signed by the IdP, its nonce binds it to the
-// request, requester, scope declaration, the vote and its duration, the
-// vote's scope covers the task's, and its duration covers valid_until.
+// request, requester, scope declaration, the vote and its limits, the
+// vote's scope covers the task's, and its limits cover valid_until.
 func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t workflow.Task) error {
 	if t.Schema == nil || len(t.Evidence) == 0 {
 		return workflow.Permanentf("evidence: this instance acts only on verified approvals, and the task has none")
@@ -82,6 +82,9 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	maxAge := c.MaxAuthAge
 	if maxAge <= 0 {
 		maxAge = 10 * time.Minute
+	}
+	if t.ValidUntil == nil {
+		return workflow.Permanentf("evidence: the task has no valid_until")
 	}
 	if t.Requester.Name == "" || t.Requester.Subject == "" {
 		return workflow.Permanentf("evidence: the requester has no IdP identity to check approvers against")
@@ -98,22 +101,28 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	if t.PublicKey != want {
 		return workflow.Permanentf("evidence: the task's public key is not the approved one")
 	}
-	subs := map[string]bool{}
-	seats := map[int]bool{}
+	var ok []approval
 	var reasons []string
 	for _, e := range t.Evidence {
-		if seats[e.Seat] {
-			reasons = append(reasons, fmt.Sprintf("seat %d: counted already", e.Seat))
+		a, err := checkOne(ctx, v, c, t, e, maxAge)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("seat %d: %v", e.Seat, err))
 			continue
 		}
-		sub, err := checkOne(ctx, v, c, t, e, maxAge)
+		ok = append(ok, a)
+	}
+	ok, short := lasting(ok, *t.ValidUntil)
+	reasons = append(reasons, short...)
+	subs := map[string]bool{}
+	seats := map[int]bool{}
+	for _, a := range ok {
 		switch {
-		case err != nil:
-			reasons = append(reasons, fmt.Sprintf("seat %d: %v", e.Seat, err))
-		case subs[sub]:
-			reasons = append(reasons, fmt.Sprintf("seat %d: the same approver as another seat", e.Seat))
+		case seats[a.seat]:
+			reasons = append(reasons, fmt.Sprintf("seat %d: counted already", a.seat))
+		case subs[a.sub]:
+			reasons = append(reasons, fmt.Sprintf("seat %d: the same approver as another seat", a.seat))
 		default:
-			subs[sub], seats[e.Seat] = true, true
+			subs[a.sub], seats[a.seat] = true, true
 		}
 	}
 	if len(subs) < need {
@@ -123,51 +132,93 @@ func verifyEvidence(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t
 	return nil
 }
 
-// checkOne verifies one approval and returns the approver's subject.
+// approval is one verified vote.
+type approval struct {
+	seat     int
+	sub      string
+	signed   time.Time     // the token's iat: when the approver voted
+	duration time.Duration // 0: none given
+}
+
+// lasting keeps the approvals whose duration reaches until, and says why it
+// dropped the others. Durations count from when enough people approved. The
+// server says when that was, and the executor can't check it, but it can't
+// be later than the last of the approvals that count: without that one the
+// quorum wasn't met. (If an agent, whose vote carries no evidence, completed
+// the quorum long after the humans, this refuses: a human has to vote again.)
+// Dropping one can move
+// that bound earlier, so repeat until nothing changes.
+func lasting(as []approval, until time.Time) (kept []approval, reasons []string) {
+	for {
+		var start time.Time
+		for _, a := range as {
+			if a.signed.After(start) {
+				start = a.signed
+			}
+		}
+		kept = nil
+		for _, a := range as {
+			if a.duration > 0 && start.Add(a.duration+evidenceSlack).Before(until) {
+				reasons = append(reasons, fmt.Sprintf("seat %d: no verified approval is late enough for this vote's %s to reach valid_until", a.seat, a.duration))
+				continue
+			}
+			kept = append(kept, a)
+		}
+		if len(kept) == len(as) {
+			return kept, reasons
+		}
+		as = kept
+	}
+}
+
+// checkOne verifies one approval, except whether its duration lasts (see
+// lasting).
 func checkOne(ctx context.Context, v idTokenVerifier, c *EvidenceConfig, t workflow.Task, e workflow.Evidence,
-	maxAge time.Duration) (string, error) {
+	maxAge time.Duration) (approval, error) {
 	idt, err := v.Verify(ctx, e.Token)
 	if err != nil {
-		return "", err
+		return approval{}, err
 	}
 	b := workflow.Binding{Instance: t.Instance, RequestID: t.RequestID, Requester: t.Requester.Name,
 		ReqIssuer: t.Requester.Issuer, ReqSubject: t.Requester.Subject, Schema: *t.Schema, Seat: e.Seat,
-		VoteRev: e.VoteRev, Scope: e.Scope, DurationMS: e.DurationMS}
+		VoteRev: e.VoteRev, Scope: e.Scope, DurationMS: e.DurationMS,
+		UntilMS: e.UntilMS}
 	if idt.Nonce != b.Nonce() {
-		return "", fmt.Errorf("nonce doesn't match the vote")
+		return approval{}, fmt.Errorf("nonce doesn't match the vote")
 	}
 	var cl struct {
 		AuthTime int64 `json:"auth_time"`
 	}
 	var all map[string]any
 	if err := idt.Claims(&cl); err != nil {
-		return "", err
+		return approval{}, err
 	}
 	_ = idt.Claims(&all)
 	if cl.AuthTime == 0 {
-		return "", fmt.Errorf("no auth_time")
+		return approval{}, fmt.Errorf("no auth_time")
 	}
 	if idt.IssuedAt.Sub(time.Unix(cl.AuthTime, 0)) > maxAge+skew {
-		return "", fmt.Errorf("sign-in was not fresh")
+		return approval{}, fmt.Errorf("sign-in was not fresh")
 	}
-	if e.DurationMS <= 0 {
-		return "", fmt.Errorf("the vote has no duration")
+	if e.DurationMS <= 0 && e.UntilMS <= 0 {
+		return approval{}, fmt.Errorf("the vote has no time limit")
 	}
-	if t.ValidUntil == nil || idt.IssuedAt.Add(time.Duration(e.DurationMS)*time.Millisecond+evidenceSlack).Before(*t.ValidUntil) {
-		return "", fmt.Errorf("the vote doesn't last until valid_until")
+	if e.UntilMS > 0 && time.UnixMilli(e.UntilMS).Before(*t.ValidUntil) {
+		return approval{}, fmt.Errorf("the vote ends before valid_until")
 	}
 	if !t.Schema.Covers(e.Scope, t.Scope) {
-		return "", fmt.Errorf("the vote doesn't cover the scope")
+		return approval{}, fmt.Errorf("the vote doesn't cover the scope")
 	}
 	if idt.Subject == t.Requester.Subject && idt.Issuer == t.Requester.Issuer {
-		return "", fmt.Errorf("the requester can't approve their own request")
+		return approval{}, fmt.Errorf("the requester can't approve their own request")
 	}
 	for _, rule := range c.RequireClaims {
 		if !claimHolds(all, rule) {
-			return "", fmt.Errorf("claim %s doesn't hold", rule)
+			return approval{}, fmt.Errorf("claim %s doesn't hold", rule)
 		}
 	}
-	return idt.Subject, nil
+	return approval{seat: e.Seat, sub: idt.Subject, signed: idt.IssuedAt,
+		duration: time.Duration(max(e.DurationMS, 0)) * time.Millisecond}, nil
 }
 
 func claimHolds(m map[string]any, rule string) bool {

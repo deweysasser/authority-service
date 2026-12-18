@@ -292,3 +292,23 @@ func httpGet(t *testing.T, h http.Handler) io.Reader {
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 	return rec.Body
 }
+
+func TestVoteUntil(t *testing.T) {
+	e := setup(t)
+	id := e.create()
+	vote := func(body map[string]any) (int, map[string]any) {
+		body["choice"] = "approve"
+		return e.do("POST", "/request/"+id+"/vote", e.alice, body)
+	}
+	code, doc := vote(map[string]any{"until": "2026-12-16T13:00:00Z"})
+	assert.Equal(t, http.StatusUnprocessableEntity, code, "%v", doc)
+	code, doc = vote(map[string]any{"duration": "0", "until": "2026-12-16T15:00:00Z"})
+	assert.Equal(t, http.StatusUnprocessableEntity, code, "%v", doc)
+	code, doc = vote(map[string]any{"duration": "2h", "until": "2026-12-16T15:30:00+01:00"})
+	require.Equal(t, http.StatusOK, code, "%v", doc)
+	assert.Equal(t, "2026-12-16T14:30:00Z", doc["result"].(map[string]any)["valid_until"])
+	assert.Equal(t, "2026-12-16T14:00:00Z", doc["approved_at"])
+	v := doc["seats"].([]any)[0].(map[string]any)["vote"].(map[string]any)
+	assert.Equal(t, "2h0m0s", v["duration"])
+	assert.Equal(t, "2026-12-16T14:30:00Z", v["until"])
+}

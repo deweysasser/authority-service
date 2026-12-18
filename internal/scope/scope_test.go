@@ -175,35 +175,48 @@ func TestDuration_JSON(t *testing.T) {
 }
 
 func TestDurationPolicy(t *testing.T) {
-	h := func(n int) *time.Duration { d := time.Duration(n) * time.Hour; return &d }
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	dur := func(n int) Limit { d := time.Duration(n) * time.Hour; return Limit{Duration: &d} }
+	until := func(n int) Limit { u := now.Add(time.Duration(n) * time.Hour); return Limit{Until: &u} }
+	grant := func(p *DurationPolicy, l Limit) Limit {
+		t.Helper()
+		got, err := p.Grant(l, now)
+		require.NoError(t, err)
+		return got
+	}
+
 	p := &DurationPolicy{Requested: Duration(4 * time.Hour), Required: true}
 	require.NoError(t, p.Validate())
-
-	got, err := p.Grant(nil)
-	require.NoError(t, err)
-	assert.Equal(t, 4*time.Hour, *got, "no duration given means the requested one")
-
-	got, err = p.Grant(h(1))
-	require.NoError(t, err)
-	assert.Equal(t, time.Hour, *got)
-
-	_, err = p.Grant(h(5))
+	assert.Equal(t, dur(4), grant(p, Limit{}), "nothing given means what was requested")
+	assert.Equal(t, dur(1), grant(p, dur(1)))
+	assert.Equal(t, Limit{Duration: dur(4).Duration, Until: until(2).Until}, grant(p, until(2)), "an earlier end may be added")
+	_, err := p.Grant(dur(5), now)
 	assert.ErrorIs(t, err, ErrDurationTooLong)
+	_, err = p.Grant(dur(0), now)
+	assert.ErrorIs(t, err, ErrWidened, "zero is not a grant duration (end-now is separate)")
+	_, err = p.Grant(until(0), now)
+	assert.ErrorIs(t, err, ErrWidened, "already passed")
 
-	zero := time.Duration(0)
-	_, err = p.Grant(&zero)
-	assert.Error(t, err, "zero is not a grant duration (end-now is separate)")
+	p = &DurationPolicy{Until: until(6).Until, Required: true}
+	require.NoError(t, p.Validate())
+	assert.Equal(t, until(6), grant(p, Limit{}))
+	assert.Equal(t, until(3), grant(p, until(3)))
+	assert.Equal(t, Limit{Duration: dur(1).Duration, Until: until(6).Until}, grant(p, dur(1)))
+	_, err = p.Grant(until(7), now)
+	assert.ErrorIs(t, err, ErrDurationTooLong, "later than requested")
+	_, err = p.Grant(Limit{}, now.Add(6*time.Hour))
+	assert.Error(t, err, "the requested end has passed")
 
 	var none *DurationPolicy
-	got, err = none.Grant(nil)
-	require.NoError(t, err)
-	assert.Nil(t, got, "no policy and no duration: open-ended")
-	got, err = none.Grant(h(2))
-	require.NoError(t, err)
-	assert.Equal(t, 2*time.Hour, *got, "a voter may still limit an open-ended request")
+	assert.Equal(t, Limit{}, grant(none, Limit{}), "open-ended")
+	assert.Equal(t, dur(2), grant(none, dur(2)), "a voter may still limit an open-ended request")
+	assert.Equal(t, until(2), grant(none, until(2)))
+	_, err = none.Grant(until(31*24), now)
+	assert.ErrorIs(t, err, ErrDurationTooLong)
 
-	assert.Error(t, (&DurationPolicy{Required: true}).Validate(), "required needs a requested duration")
+	assert.Error(t, (&DurationPolicy{Required: true}).Validate(), "required needs a limit")
 	assert.Error(t, (&DurationPolicy{Requested: Duration(MaxDuration + time.Second)}).Validate())
+	assert.Error(t, (&DurationPolicy{Requested: 1}).Validate(), "under a millisecond")
 }
 
 func TestCovers(t *testing.T) {

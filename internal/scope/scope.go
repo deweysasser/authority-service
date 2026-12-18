@@ -478,11 +478,36 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// DurationPolicy is the asker's duration declaration (spec §4.5). A nil
-// policy means approvals are open-ended unless a voter limits them.
+// Limit is how long an approval lasts: for up to Duration, counted from when
+// enough people have approved, and not past Until. Either may be nil; with
+// both nil it is open-ended (spec §4.5).
+type Limit struct {
+	Duration *time.Duration
+	Until    *time.Time
+}
+
+// End is when the limit runs out if its clock started at start; nil if it
+// never does.
+func (l Limit) End(start time.Time) *time.Time {
+	var end *time.Time
+	if l.Duration != nil {
+		t := start.Add(*l.Duration)
+		end = &t
+	}
+	if l.Until != nil && (end == nil || l.Until.Before(*end)) {
+		t := *l.Until
+		end = &t
+	}
+	return end
+}
+
+// DurationPolicy is how long the asker wants an approval to last: for up to
+// Requested, not past Until, or both (spec §4.5). A nil policy means
+// approvals are open-ended unless a voter limits them.
 type DurationPolicy struct {
-	Requested Duration `json:"requested,omitempty"`
-	Required  bool     `json:"required,omitempty"`
+	Requested Duration   `json:"requested,omitempty"`
+	Until     *time.Time `json:"until,omitempty"`
+	Required  bool       `json:"required,omitempty"`
 }
 
 // Validate checks the policy.
@@ -490,35 +515,53 @@ func (p *DurationPolicy) Validate() error {
 	if p == nil {
 		return nil
 	}
-	if p.Requested < 0 || time.Duration(p.Requested) > MaxDuration {
+	d := time.Duration(p.Requested)
+	if d < 0 || d > MaxDuration || (d > 0 && d < time.Millisecond) {
 		return schemaErr("duration: requested must be between 0 and %s", MaxDuration)
 	}
-	if p.Required && p.Requested == 0 {
-		return schemaErr("duration: required needs a requested duration")
+	if p.Required && p.Requested == 0 && p.Until == nil {
+		return schemaErr("duration: required needs a requested duration or an until")
 	}
 	return nil
 }
 
-// Grant returns the duration a vote grants: d if given (it must be positive
-// and not exceed the requested duration), else the requested duration, else
-// nil (open-ended).
-func (p *DurationPolicy) Grant(d *time.Duration) (*time.Duration, error) {
-	if d != nil {
-		if *d <= 0 {
-			return nil, fmt.Errorf("%w: duration must be positive", ErrWidened)
+// Grant returns the limit a vote at now grants. What the voter leaves out
+// is what was requested; what they give may only be shorter or earlier.
+// Times are kept to the millisecond.
+func (p *DurationPolicy) Grant(l Limit, now time.Time) (Limit, error) {
+	var out Limit
+	if p != nil {
+		if p.Requested > 0 {
+			d := time.Duration(p.Requested).Truncate(time.Millisecond)
+			out.Duration = &d
 		}
-		if *d > MaxDuration {
-			return nil, ErrDurationTooLong
+		if p.Until != nil {
+			t := p.Until.Truncate(time.Millisecond)
+			out.Until = &t
 		}
-		if p != nil && p.Requested > 0 && *d > time.Duration(p.Requested) {
-			return nil, ErrDurationTooLong
-		}
-		v := *d
-		return &v, nil
 	}
-	if p != nil && p.Requested > 0 {
-		v := time.Duration(p.Requested)
-		return &v, nil
+	if l.Duration != nil {
+		d := l.Duration.Truncate(time.Millisecond)
+		if d <= 0 {
+			return Limit{}, fmt.Errorf("%w: duration must be positive", ErrWidened)
+		}
+		if d > MaxDuration || (out.Duration != nil && d > *out.Duration) {
+			return Limit{}, ErrDurationTooLong
+		}
+		out.Duration = &d
 	}
-	return nil, nil
+	if l.Until != nil {
+		t := l.Until.Truncate(time.Millisecond)
+		if out.Until != nil && t.After(*out.Until) {
+			return Limit{}, fmt.Errorf("%w: until is later than requested", ErrDurationTooLong)
+		}
+		if t.Sub(now) > MaxDuration {
+			return Limit{}, fmt.Errorf("%w: until is more than %s away", ErrDurationTooLong, MaxDuration)
+		}
+		out.Until = &t
+	}
+	if out.Until != nil && !out.Until.After(now) {
+		return Limit{}, fmt.Errorf("%w: until has already passed", ErrWidened)
+	}
+	return out, nil
 }

@@ -102,6 +102,9 @@ func (in *StandingInput) validate() error {
 	if err := in.Duration.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
+	if in.Duration != nil && in.Duration.Until != nil {
+		return invalid("a standing request's duration can't have an until: each case may give its own")
+	}
 	for _, d := range []*scope.Duration{in.DefaultExpiry, in.FreshAuth} {
 		if d != nil && *d <= 0 {
 			return invalid("durations must be positive")

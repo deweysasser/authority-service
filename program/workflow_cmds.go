@@ -37,7 +37,8 @@ type RequestCmd struct {
 	Standing          string        `arg:"" help:"Standing request key"`
 	Set               []string      `short:"s" help:"Scope value: field=value (sets: a,b,c; flags: true/false)"`
 	ScopeFile         string        `help:"Requested scope values as a JSON object"`
-	Duration          time.Duration `short:"d" help:"How long (at most the standing request's maximum)"`
+	Duration          time.Duration `short:"d" help:"For up to this long, from when it is approved (at most the standing request's maximum)"`
+	Until             string        `help:"Not past this time: 18:00, \"2026-12-18 18:00\" (local time) or RFC 3339"`
 	Justification     string        `short:"j" help:"Why (markdown)"`
 	JustificationFile string        `help:"Read the justification from a file (- for stdin)"`
 	Key               string        `help:"Public key to use (default: generate ~/.ssh/approval_<key>)"`
@@ -172,8 +173,12 @@ func (c *RequestCmd) Run(ctx context.Context) error {
 	} else if b != nil {
 		body["justification"] = string(b)
 	}
-	if c.Duration > 0 {
-		body["duration"] = map[string]any{"requested": scope.Duration(c.Duration)}
+	until, err := parseUntil(c.Until, time.Now())
+	if err != nil {
+		return err
+	}
+	if c.Duration > 0 || until != nil {
+		body["duration"] = scope.DurationPolicy{Requested: scope.Duration(c.Duration), Until: until}
 	}
 	priv := ""
 	for _, f := range st.Scope.Fields {

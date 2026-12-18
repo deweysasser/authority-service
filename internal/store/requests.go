@@ -58,15 +58,42 @@ type Ref struct {
 	Kind string `json:"kind,omitempty"`
 }
 
-// VoteDoc is a seat's current vote.
+// VoteDoc is a seat's current vote. An approval lasts for up to Duration,
+// counted from the request's approved_at, and not past Until.
 type VoteDoc struct {
-	Choice     string       `json:"choice"` // approve | reject
-	Scope      scope.Values `json:"scope,omitempty"`
-	ValidUntil *time.Time   `json:"valid_until,omitempty"`
-	Note       string       `json:"note,omitempty"`
-	By         Ref          `json:"by"`
-	At         time.Time    `json:"at"`
-	VoteRev    int          `json:"vote_rev"`
+	Choice   string          `json:"choice"` // approve | reject
+	Scope    scope.Values    `json:"scope,omitempty"`
+	Duration *scope.Duration `json:"duration,omitempty"`
+	Until    *time.Time      `json:"until,omitempty"`
+	// ValidUntil is when the approval ends; absent while that isn't known
+	// (a duration that hasn't started) or it is open-ended.
+	ValidUntil *time.Time `json:"valid_until,omitempty"`
+	// Expired means the approval has ended and no longer counts. On a
+	// pending request the seat is asked again.
+	Expired bool      `json:"expired,omitempty"`
+	Note    string    `json:"note,omitempty"`
+	By      Ref       `json:"by"`
+	At      time.Time `json:"at"`
+	VoteRev int       `json:"vote_rev"`
+}
+
+func (v *VoteDoc) limit() scope.Limit {
+	return scope.Limit{Duration: (*time.Duration)(v.Duration), Until: v.Until}
+}
+
+// setEnd fills ValidUntil and Expired. approvedAt starts the duration.
+func (v *VoteDoc) setEnd(approvedAt *time.Time, now time.Time) {
+	switch {
+	case approvedAt != nil:
+		v.ValidUntil = v.limit().End(*approvedAt)
+	case v.Duration == nil:
+		v.ValidUntil = v.Until
+	}
+	end := v.ValidUntil
+	if end == nil {
+		end = v.Until // the duration hasn't started, but this can pass
+	}
+	v.Expired = end != nil && !end.After(now)
 }
 
 // Seat is one approver slot.
@@ -80,7 +107,8 @@ type Seat struct {
 	chainIDs []string
 }
 
-// Tally counts current votes.
+// Tally counts current votes. While a request is pending, an approval that
+// has ended counts as not voted.
 type Tally struct {
 	Approve  int `json:"approve"`
 	Reject   int `json:"reject"`
@@ -125,11 +153,14 @@ type Request struct {
 	Result            *ResultRev            `json:"result"`
 	History           []ResultRev           `json:"history"`
 	CreatedAt         time.Time             `json:"created_at"`
-	ExpiresAt         *time.Time            `json:"expires_at,omitempty"`
-	ResolvedAt        *time.Time            `json:"resolved_at,omitempty"`
-	ClosedAt          *time.Time            `json:"closed_at,omitempty"`
-	ActedOn           *int                  `json:"acted_on,omitempty"`
-	CloseNote         string                `json:"close_note,omitempty"`
+	// ApprovedAt is when enough people first approved. It starts every
+	// approval's duration, once: later votes don't move it.
+	ApprovedAt *time.Time `json:"approved_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	ResolvedAt *time.Time `json:"resolved_at,omitempty"`
+	ClosedAt   *time.Time `json:"closed_at,omitempty"`
+	ActedOn    *int       `json:"acted_on,omitempty"`
+	CloseNote  string     `json:"close_note,omitempty"`
 
 	callback string
 }
@@ -177,21 +208,21 @@ func (r *Request) MaySeat(actorID string) bool {
 
 // Request loads the full request document.
 func (s *Store) Request(ctx context.Context, id string) (Request, error) {
-	return loadRequest(ctx, s.r, id)
+	return loadRequest(ctx, s.r, id, s.now())
 }
 
-func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
+func loadRequest(ctx context.Context, q querier, id string, now time.Time) (Request, error) {
 	var r Request
 	var scopeJSON string
 	var durJSON, ctxJSON, closeNote sql.NullString
 	var created int64
-	var expires, resolved, closed sql.NullInt64
+	var expires, approved, resolved, closed sql.NullInt64
 	var actedOn, freshAuth sql.NullInt64
 	var standingID, standingKey, reqBy, reqByName, reqByKind, callback, renews sql.NullString
 	err := q.QueryRowContext(ctx, `
 		SELECT r.id, r.code, r.state, r.revision, r.client_id, c.name, r.title, r.justification, r.question,
 		       r.scope, r.duration, r.quorum, r.veto, r.min_human_approvals, r.priority, r.revisable, r.context,
-		       r.created_at, r.expires_at, r.resolved_at, r.closed_at, r.acted_on_revision, r.close_note,
+		       r.created_at, r.expires_at, r.approved_at, r.resolved_at, r.closed_at, r.acted_on_revision, r.close_note,
 		       r.standing_id, sr.key, r.requested_by, a.name, a.kind, r.fresh_auth_ms, r.callback, r.renews
 		FROM requests r JOIN clients c ON c.id = r.client_id
 		LEFT JOIN standing_requests sr ON sr.id = r.standing_id
@@ -199,7 +230,7 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 		WHERE r.id = ?`, id).Scan(
 		&r.ID, &r.Code, &r.State, &r.Revision, &r.Client.ID, &r.Client.Name, &r.Title, &r.Justification, &r.Question,
 		&scopeJSON, &durJSON, &r.Quorum, &r.Veto, &r.MinHumanApprovals, &r.Priority, &r.Revisable, &ctxJSON,
-		&created, &expires, &resolved, &closed, &actedOn, &closeNote,
+		&created, &expires, &approved, &resolved, &closed, &actedOn, &closeNote,
 		&standingID, &standingKey, &reqBy, &reqByName, &reqByKind, &freshAuth, &callback, &renews)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Request{}, ErrNotFound
@@ -221,7 +252,8 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 		r.Context = json.RawMessage(ctxJSON.String)
 	}
 	r.CreatedAt = fromMS(created)
-	r.ExpiresAt, r.ResolvedAt, r.ClosedAt = ptrMS(expires), ptrMS(resolved), ptrMS(closed)
+	r.ExpiresAt, r.ApprovedAt = ptrMS(expires), ptrMS(approved)
+	r.ResolvedAt, r.ClosedAt = ptrMS(resolved), ptrMS(closed)
 	if actedOn.Valid {
 		v := int(actedOn.Int64)
 		r.ActedOn = &v
@@ -238,7 +270,7 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 		r.FreshAuth = &d
 	}
 	r.callback, r.Renews = callback.String, renews.String
-	if err := loadSeats(ctx, q, &r); err != nil {
+	if err := loadSeats(ctx, q, &r, now); err != nil {
 		return Request{}, err
 	}
 	if err := loadHistory(ctx, q, &r); err != nil {
@@ -247,7 +279,7 @@ func loadRequest(ctx context.Context, q querier, id string) (Request, error) {
 	return r, nil
 }
 
-func loadSeats(ctx context.Context, q querier, r *Request) error {
+func loadSeats(ctx context.Context, q querier, r *Request, now time.Time) error {
 	names := map[string]Ref{}
 	ref := func(id string) (Ref, error) {
 		if v, ok := names[id]; ok {
@@ -308,10 +340,14 @@ func loadSeats(ctx context.Context, q querier, r *Request) error {
 			if v.By, err = ref(v.By.ID); err != nil {
 				return err
 			}
-			if v.Choice == "approve" {
-				r.Tally.Approve++
-			} else {
+			v.setEnd(r.ApprovedAt, now)
+			switch {
+			case v.Choice != "approve":
 				r.Tally.Reject++
+			case v.Expired && r.State == ReqPending:
+				r.Tally.NotVoted++
+			default:
+				r.Tally.Approve++
 			}
 		} else {
 			r.Tally.NotVoted++
@@ -326,12 +362,12 @@ func currentVote(ctx context.Context, q querier, reqID string, seat int) (*VoteD
 	var v VoteDoc
 	var approve bool
 	var scopeJSON sql.NullString
-	var until sql.NullInt64
+	var dur, until sql.NullInt64
 	var at int64
 	err := q.QueryRowContext(ctx, `
-		SELECT vote_rev, approve, scope, valid_until, note, actor_id, at FROM votes
+		SELECT vote_rev, approve, scope, duration_ms, until, note, actor_id, at FROM votes
 		WHERE request_id = ? AND seat_no = ? ORDER BY vote_rev DESC LIMIT 1`, reqID, seat).
-		Scan(&v.VoteRev, &approve, &scopeJSON, &until, &v.Note, &v.By.ID, &at)
+		Scan(&v.VoteRev, &approve, &scopeJSON, &dur, &until, &v.Note, &v.By.ID, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -347,7 +383,11 @@ func currentVote(ctx context.Context, q querier, reqID string, seat int) (*VoteD
 			return nil, err
 		}
 	}
-	v.ValidUntil, v.At = ptrMS(until), fromMS(at)
+	if dur.Valid {
+		d := scope.Duration(time.Duration(dur.Int64) * time.Millisecond)
+		v.Duration = &d
+	}
+	v.Until, v.At = ptrMS(until), fromMS(at)
 	return &v, nil
 }
 
@@ -412,13 +452,16 @@ func (s *Store) ListRequests(ctx context.Context, clientID, state, before string
 }
 
 // Inbox returns pending requests where actorID is a seat's assignee and the
-// seat has not voted, oldest first.
+// seat has no standing vote, oldest first. An approval whose "until" passed
+// before enough others approved no longer stands.
 func (s *Store) Inbox(ctx context.Context, actorID string) ([]Request, error) {
 	return s.requestsByQuery(ctx, `
 		SELECT r.id FROM requests r JOIN seats st ON st.request_id = r.id
 		WHERE st.assignee_id = ? AND r.state = 'pending'
-		  AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.request_id = r.id AND v.seat_no = st.seat_no)
-		ORDER BY CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, r.id`, actorID)
+		  AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.request_id = r.id AND v.seat_no = st.seat_no
+		    AND (v.until IS NULL OR v.until > ?)
+		    AND v.vote_rev = (SELECT max(w.vote_rev) FROM votes w WHERE w.request_id = v.request_id AND w.seat_no = v.seat_no))
+		ORDER BY CASE r.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, r.id`, actorID, toMS(s.now()))
 }
 
 func (s *Store) requestsByQuery(ctx context.Context, q string, args ...any) ([]Request, error) {

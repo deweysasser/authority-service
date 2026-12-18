@@ -348,6 +348,9 @@ func (u *UI) casePage(w http.ResponseWriter, r *http.Request, rc *reqCtx, st sto
 	if form != nil {
 		data["Justification"] = form.Note
 		data["PublicKey"] = r.PostFormValue("public_key")
+		if t, err := time.Parse(time.RFC3339, form.Until); err == nil {
+			data["Until"] = &t
+		}
 	}
 	u.render(w, r, rc, "case", "Request "+st.Title, data)
 }
@@ -376,12 +379,15 @@ func (u *UI) handleCaseCreate(w http.ResponseWriter, r *http.Request, rc *reqCtx
 	}
 	nr := store.NewRequest{Standing: st.Key, Justification: strings.TrimSpace(form.Note), Scope: store.ValuesScope(in.Scope),
 		PublicKey: strings.TrimSpace(r.PostFormValue("public_key"))}
-	if in.Duration != nil {
-		nr.Duration = &scope.DurationPolicy{Requested: scope.Duration(*in.Duration)}
+	if in.Duration != nil || in.Until != nil {
+		nr.Duration = &scope.DurationPolicy{Until: in.Until}
+		if in.Duration != nil {
+			nr.Duration.Requested = scope.Duration(*in.Duration)
+		}
 	}
 	req, _, err := u.st.FileCase(r.Context(), rc.P, st.Key, nr, r.PostFormValue("idem"))
 	if err != nil {
-		if !isUserError(err) && !errors.Is(err, scope.ErrWidened) {
+		if !isUserError(err) && !errors.Is(err, scope.ErrWidened) && !errors.Is(err, scope.ErrDurationTooLong) {
 			return err
 		}
 		w.WriteHeader(http.StatusUnprocessableEntity)

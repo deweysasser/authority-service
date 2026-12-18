@@ -302,7 +302,7 @@ func (s *Store) Delegate(ctx context.Context, p Principal, reqID, to, note strin
 		return Request{}, invalid("note too long")
 	}
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		req, err := loadRequest(ctx, tx, reqID)
+		req, err := loadRequest(ctx, tx, reqID, s.now())
 		if err != nil || !req.CanSee(p.ID) {
 			return ErrNotFound
 		}
@@ -567,7 +567,7 @@ func (s *Store) Escalate(ctx context.Context, p Principal, reqID, note string) (
 		return Request{}, invalid("note too long")
 	}
 	err := s.write(ctx, func(tx *sql.Tx) error {
-		req, err := loadRequest(ctx, tx, reqID)
+		req, err := loadRequest(ctx, tx, reqID, s.now())
 		if err != nil || !req.CanSee(p.ID) {
 			return ErrNotFound
 		}
