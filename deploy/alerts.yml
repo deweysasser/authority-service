@@ -1,8 +1,6 @@
 # vmalert / Prometheus-compatible alert rules for the approval service.
 # Metric names come from the server's /metrics endpoint (internal/obs,
-# internal/notify). Rules marked SPEC-ONLY reference metrics named in spec
-# §12 that the server does not export yet; they evaluate to nothing until it
-# does.
+# internal/notify).
 groups:
   - name: approval
     interval: 1m

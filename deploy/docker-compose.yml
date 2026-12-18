@@ -38,11 +38,11 @@ services:
       context: ..
       dockerfile: Dockerfile
       args:
-        PROGRAM: approval-service
+        PROGRAM: authority-service
         GO_VERSION: "1.26.0"
-    image: approval-service:dev
+    image: authority-service:dev
     # The repo Dockerfile leaves ENTRYPOINT empty (`make image` patches it).
-    entrypoint: ["/approval-service"]
+    entrypoint: ["/authority-service"]
     command: ["server"]
     network_mode: service:dex
     depends_on:
@@ -62,6 +62,11 @@ services:
       APPROVAL_OIDC_CLIENT_ID: approval
       APPROVAL_OIDC_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
       APPROVAL_BOOTSTRAP_ADMIN: admin@example.com
+      # This Dex version puts no auth_time in its ID tokens, so the server can't tell how
+      # recent a sign-in is and refuses every vote under the default 12h
+      # step-up window. Off for this dev stack only; keep it on with an IdP
+      # that sends auth_time.
+      APPROVAL_VOTE_MAX_AUTH_AGE: "0"
       APPROVAL_SECRET_KEY_FILE: /run/secrets/secret_key
       # Mailpit offers no STARTTLS; insecure=1 permits plaintext SMTP.
       # Never use it against a real relay.
