@@ -454,7 +454,8 @@ func newRootSim(t *testing.T, notRoot, writable string) *rootSim {
 		// stat [-c|-f] FMT -- PATH: root unless PATH ends with notRoot. With
 		// notRoot "." only the literal cwd is the account's (a directory
 		// swapped between the path check and the cd).
-		"stat": "#!/bin/sh\nfor last; do :; done\nm=" + shellQuote(notRoot) + "\n" +
+		// Modes are the real ones.
+		"stat": "#!/bin/sh\ncase \"$2\" in %a|%Lp) exec /usr/bin/stat \"$@\" ;; esac\nfor last; do :; done\nm=" + shellQuote(notRoot) + "\n" +
 			"if [ \"$m\" = . ]; then if [ \"$last\" = . ]; then echo " + me + "; else echo 0; fi; exit 0; fi\n" +
 			"if [ \"$last\" = . ]; then last=$(pwd -P); fi\n" +
 			"case \"$last\" in *\"$m\") [ -n \"$m\" ] && { echo " + me + "; exit 0; } ;; esac\necho 0\n",
@@ -499,6 +500,20 @@ func TestRemoteAsRoot(t *testing.T) {
 		require.NoError(t, grantDeploy(t, f))
 		assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
 		assert.Empty(t, r.dropped(t), "no privilege drop needed")
+	})
+	t.Run("root's alone: an existing file keeps its mode", func(t *testing.T) {
+		// Root's 0644 file must stay readable: sshd reads it as the account.
+		newRootSim(t, "", "")
+		f := newFixture(t, true, "")
+		file := f.file("db-2", "deploy")
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		require.NoError(t, os.WriteFile(file, []byte("ssh-ed25519 AAAA permanent\n"), 0o644))
+		require.NoError(t, os.Chmod(file, 0o644)) // whatever the umask
+		require.NoError(t, grantDeploy(t, f))
+		assert.Contains(t, f.read(t, "db-2", "deploy"), "approval:g1")
+		st, err := os.Stat(file)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o644), st.Mode().Perm())
 	})
 	t.Run("account's directory: runs as the account", func(t *testing.T) {
 		r := newRootSim(t, ".ssh", "")
