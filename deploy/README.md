@@ -5,7 +5,7 @@ a metrics/logging stack:
 
 | Service | Image | Role |
 |---|---|---|
-| `approval` | built from `../Dockerfile` (`approval-service:dev`) | UI + API on `127.0.0.1:8080` (published via `dex`); `/metrics` on `:9090`, internal only |
+| `approval` | built from `../Dockerfile` (`authority-service:dev`) | UI + API on `127.0.0.1:8080` (published via `dex`); `/metrics` on `:9090`, internal only |
 | `dex` | `ghcr.io/dexidp/dex:v2.43.1` | OIDC issuer `http://localhost:5556/dex` (`dex/config.yaml`); static users |
 | `mailpit` | `axllent/mailpit:v1.28` | SMTP sink (`mailpit:1025`); UI on `127.0.0.1:8025` |
 | `signal-cli` | `registry.gitlab.com/packaging/signal-cli/signal-cli-native:latest` | Profile `signal` only. `daemon --http`, JSON-RPC at `/api/v1/rpc` |
@@ -15,7 +15,9 @@ a metrics/logging stack:
 | `vmalert` | `victoriametrics/vmalert:v1.156.0` | Evaluates `alerts.yml`; state on `127.0.0.1:8880` |
 | `data-init` | `busybox:1.37` | One-shot: chowns the data volume to uid 1000 |
 
-**This is an example, not a production configuration.** Plain HTTP (so no
+**This is an example, not a production configuration** (for that, see
+[docs/deployment.md](../docs/deployment.md)). Step-up is off (`APPROVAL_VOTE_MAX_AUTH_AGE=0`)
+because this Dex version sends no `auth_time`. Plain HTTP (so no
 `__Host-` cookies), a static-password IdP with in-memory storage, an SMTP sink
 with `?insecure=1`, world-readable secret files, no auth on the observability
 services, Vector mounts the Docker socket, vmalert sends alerts nowhere.
@@ -44,10 +46,10 @@ via `APPROVAL_BOOTSTRAP_ADMIN`). `alice@example.com` and `bob@example.com`
 (same password) start pending. Then:
 
 ```sh
-C="docker compose -f deploy/docker-compose.yml"
-$C exec approval /approval-service admin list-actors
-$C exec approval /approval-service admin set-actor --name alice --verb approve
-$C exec approval /approval-service admin create-client --owner admin --name demo
+C() { docker compose -f deploy/docker-compose.yml "$@"; }
+C exec approval /authority-service admin list-actors
+C exec approval /authority-service admin set-actor --name alice --verb approve
+C exec approval /authority-service admin create-client --owner admin --name demo
 ```
 
 See the root [README](../README.md) for the ask/vote walkthrough.
@@ -62,15 +64,15 @@ daemon is useful. Link to an existing phone (prints a `sgnl://` URI; render it
 as a QR code and scan it in Signal → Linked devices):
 
 ```sh
-C="docker compose -f deploy/docker-compose.yml"
-$C --profile signal run --rm signal-cli link -n approval-dev
+C() { docker compose -f deploy/docker-compose.yml "$@"; }
+C --profile signal run --rm signal-cli link -n approval-dev
 ```
 
 Then start with the endpoint and account set:
 
 ```sh
 export APPROVAL_SIGNAL_RPC=http://signal-cli:3000/api/v1/rpc APPROVAL_SIGNAL_ACCOUNT=+15550000000
-$C --profile signal up -d
+C --profile signal up -d
 approval channels add signal +15551234567     # code arrives over Signal
 approval channels verify <channel-id> <code>
 ```
@@ -93,7 +95,7 @@ http://victoria-logs:9428/insert/jsonline?_stream_fields=service,level&_msg_fiel
 Query in the VictoriaLogs UI (<http://127.0.0.1:9428/select/vmui/>):
 
 ```
-message:notify.failed
+event:notify.failed
 target:callback | sort by (_time)
 ```
 
@@ -103,11 +105,8 @@ VictoriaMetrics scrapes the server every 15 s; query at
 <http://127.0.0.1:8428/vmui/>, e.g. `approval_requests_pending` or
 `approval_outbox_failed`.
 
-`alerts.yml` defines `ApprovalServerDown`, `ApprovalGrantRevokeFailed`
-(spec-only metric, inert until workflows exist), `ApprovalOutboxFailuresGrowing`,
-`ApprovalNotificationsFailing`, `ApprovalNotificationsRetrying`,
-`ApprovalCallbacksFailing`, `ApprovalOutboxBacklog`, `ApprovalRequestStale` and
-`ApprovalPendingActors`. Check without running a stack:
+`alerts.yml` defines the rules listed in
+[docs/observability.md](../docs/observability.md#alerts). Check without running a stack:
 
 ```sh
 docker run --rm -v "$PWD/deploy/alerts.yml:/alerts.yml:ro" \

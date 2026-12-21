@@ -19,7 +19,7 @@ transforms:
     type: remap
     inputs: [containers]
     source: |
-      service = .label."com.docker.compose.service" ?? "unknown"
+      service = string(.label."com.docker.compose.service") ?? "unknown"
       parsed, err = parse_json(string!(.message))
       if err != null || !is_object(parsed) {
         # Not a JSON log line (blank lines, panic traces). Drop it;

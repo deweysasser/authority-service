@@ -157,9 +157,14 @@ FILENAME == idf { ids["approval:" $0] = 1; next }
 }' "$work/ids" "$src"
 if [ ! -s "$work/removed" ] && [ ! -s "$work/new" ]; then exit 0; fi
 cat "$work/new" >> "$tmp"
-chmod 600 "$tmp" # ./name: no leading dash (BSD chmod takes no --)
-# As root, the new file gets the old one's owner, or the account's: a key
-# file left root's 0600 is one sshd won't read for the account.
+# A new file is 0600; an existing one keeps its mode and, as root, its
+# owner: sshd reads the file as the account, so root's 0644 file rewritten
+# 0600 would lock the account out.
+perm=600
+if [ -e "$path" ]; then
+  perm=$(stat -c %a -- "$path" 2>/dev/null || stat -f %Lp -- "$path")
+fi
+chmod "$perm" "$tmp" # ./name: no leading dash (BSD chmod takes no --)
 if [ "$(id -u)" = 0 ]; then
   if [ -e "$path" ]; then
     own=$(stat -c %u:%g -- "$path" 2>/dev/null || stat -f %u:%g -- "$path")
